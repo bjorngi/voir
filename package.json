@@ -53,7 +53,7 @@
     "remark-gfm": "^4.0.1",
     "tsx": "^4.23.15",
     "uplot": "^1.6.32",
-    "web-push": "^3.6.7",
+    "web-push": "^4.0.0",
     "ws": "8.23.0"
   },
   "devDependencies": {

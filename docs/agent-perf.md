@@ -1,10 +1,10 @@
 # Agent-side latency — pi-acp `session/list` (2026-12-12)
 
-Diary of the "the app feels sluggish" investigation. Evidence lives in
-Grafana (App APM, Tempo trace `ef1ea7de55c7c85027c3e73af0b10705`,
-faro web-vitals `ttfb=30365ms, rating=poor`) and the voir journal
-(`session/list failed: ACP request timed out after 30000ms` ×25 in the
-week before the fix).
+Diary of the "the app feels sluggish" investigation, continued into the
+second tier (process spawn cost). Evidence lives in Grafana (App APM,
+Tempo trace `ef1ea7de55c7c85027c3e73af0b10705`, faro web-vitals
+`ttfb=30365ms, rating=poor`) and the voir journal (`session/list failed:
+ACP request timed out after 30000ms` ×25 in the week before the fix).
 
 ## What was slow
 
@@ -64,6 +64,51 @@ dist and silently drops both patches — patch 1's marker comment says
 the same). Long-term: upstream this (svkozak/pi-acp) or vendor a
 patched build.
 
+## VOIR PATCH 3 — warm pi pool + memoized version checks (same dist)
+
+After PATCH 2 the dominant costs were process boot, measured on the
+devbox (`pi --version` alone boots half the app: 473ms):
+
+- `session/new`/`session/load` each spawned a fresh `pi --mode rpc`
+  child (~1.2–1.4s: extensions + eager MCP-adapter connects).
+- `session/new` additionally ran **three synchronous child spawns**:
+  `buildUpdateNotice()` (spawnSync `pi --version` **plus a
+  synchronous `npm view` registry round-trip**, ~813ms) and
+  `buildStartupInfo()`'s `spawnSync pi --version` — ~1.76s total per
+  new chat, measured by bisecting timings inside the handler.
+
+Patch contents (search the dist for `VOIR PATCH 3`):
+
+1. **Warm proc pool** (SessionManager.acquireProc/refillWarm): a
+   `pi --mode rpc` proc boots in the background at agent construction
+   and after every acquire. `session/new` reuses its fresh boot
+   session (verified: the boot session is in-memory only — no file
+   until first write, so unused warm procs leave nothing in the
+   store); `session/load` switches it onto the target file via
+   `switch_session` (~240ms measured, verified identical to a
+   `--session` boot: same sessionId/sessionFile/messages). Warm
+   procs are single-cwd, capped at 30min (MCP connections go stale),
+   and disposed with the agent. `PI_ACP_WARM_PROC=0` restores stock.
+   Cost: ~214MB resident per active agent (one spare pi proc).
+2. **Memoized version/update notice** (voirPrefetchPiVersion): the
+   pi version and the npm registry check are prefetched once in the
+   background at construction; the sync builders read the memo
+   (a session/new within ~1s of agent boot just skips the version
+   line/notice until the next one). `PI_ACP_SKIP_UPDATE_CHECK=1`
+   skips the npm check entirely.
+
+Measured (patched binary, end-to-end through the ACP JSON-RPC):
+
+| op | before | after |
+|---|---|---|
+| session/new (warm) | 1,763–1,850ms | **13–15ms** |
+| session/load, 425-msg session (warm) | ~1,500ms | **220–370ms** |
+| session/new → prompt → persisted to disk | — | verified (stopReason end_turn, session file written) |
+
+Two acquires within ~1.3s of each other can outrun the background
+refill — the second pays one cold boot (same as stock). Real usage
+(one open per navigation) never hits it.
+
 ## Measured, stock vs patched (devbox, 2026-12-12)
 
 | folder | stock | patched | sessions | titles |
@@ -74,11 +119,16 @@ patched build.
 | ~/code/photos | 8,924ms | **62ms** | 13 | 13 = 13 |
 | ~/code/budget | 8,820ms | **39ms** | 8 | 8 ≥ 7 |
 
-## Voir-side change
+## Voir-side changes
 
-`listCacheTtlMs()` default `10_000` → `30_000` (app/lib/sessions.server.ts)
-— making the code match the comment that already documented 30s.
-`VOIR_LIST_CACHE_TTL_MS` still overrides (tests use 50ms).
+- `listCacheTtlMs()` default `10_000` → `30_000` (app/lib/sessions.server.ts)
+  — making the code match the comment that already documented 30s.
+  `VOIR_LIST_CACHE_TTL_MS` still overrides (tests use 50ms).
+- `listFiles` (app/lib/files.server.ts) converted to
+  stale-while-revalidate with shared in-flight walks — the @-mention
+  picker / Files tab served a ~1s cold tree walk per 30s TTL expiry;
+  stale entries answer instantly and refresh in the background
+  (same shape as the session-list cache).
 
 ## Verifying after a fleet restart
 

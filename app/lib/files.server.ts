@@ -57,11 +57,43 @@ interface CacheEntry {
 
 const CACHE_TTL_MS = 30_000;
 const cache = new Map<string, CacheEntry>();
+/** In-flight walks, shared by concurrent callers (one tree walk per
+ * folder, however many pickers ask at once). */
+const inFlight = new Map<string, Promise<string[]>>();
 
 export async function listFiles(folder: string): Promise<string[]> {
   const hit = cache.get(folder);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.files;
+  if (hit) {
+    if (Date.now() - hit.at < CACHE_TTL_MS) return hit.files;
+    // Stale-while-revalidate (same shape as the session-list cache in
+    // sessions.server.ts): serve the stale index immediately — the
+    // @-mention picker is a “must answer in milliseconds” path like the
+    // phone menu — and kick a background refresh so the next open is
+    // fresh. The walk is stat-heavy (~1s cold on a big tree); it must
+    // never sit in the request path twice per TTL window.
+    void refreshFiles(folder).catch(() => {});
+    return hit.files;
+  }
+  return refreshFiles(folder);
+}
 
+/** Issue (or join) the in-flight walk for `folder`, caching on success. */
+function refreshFiles(folder: string): Promise<string[]> {
+  const existing = inFlight.get(folder);
+  if (existing) return existing;
+  const p = walkTree(folder)
+    .then((files) => {
+      cache.set(folder, { at: Date.now(), files });
+      return files;
+    })
+    .finally(() => {
+      inFlight.delete(folder);
+    });
+  inFlight.set(folder, p);
+  return p;
+}
+
+async function walkTree(folder: string): Promise<string[]> {
   const files: string[] = [];
   const root = folder.endsWith(sep) ? folder : folder + sep;
 
@@ -112,7 +144,6 @@ export async function listFiles(folder: string): Promise<string[]> {
 
   await walk(folder);
   files.sort();
-  cache.set(folder, { at: Date.now(), files });
   return files;
 }
 

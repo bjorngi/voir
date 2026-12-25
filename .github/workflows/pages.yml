@@ -64,14 +64,14 @@ jobs:
       # same query returns it a moment later). Retry once instead of
       # needing a human to hit "re-run".
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
         continue-on-error: true
       - name: Pause before the retry
         if: steps.deployment.outcome == 'failure'
         run: sleep 25
       - id: retry
         if: steps.deployment.outcome == 'failure'
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
       - name: Fail if both deploy attempts failed
         if: steps.deployment.outcome == 'failure' && steps.retry.outcome == 'failure'
         run: |

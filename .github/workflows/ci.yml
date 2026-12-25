@@ -34,14 +34,22 @@ jobs:
         run: npm run test
 
   auto-merge:
-    # Dependabot PRs run the build-test job above. When it passes, squash-merge
-    # immediately — no repo settings or branch protection needed.
+    # The estate's Dependabot chain, third link: dependabot opens the PR, the
+    # gate above proves it, this squash-merges it, and the deploy follows.
+    # Majors merge too (owner decision: hands-off, fix-forward); hold one back
+    # with `@dependabot ignore this major version` on the PR.
     #
-    # Dependabot-triggered runs get a read-only GITHUB_TOKEN by default, but
-    # the permissions below raise it enough to merge (see
-    # https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions).
+    # HOSTED on purpose, unlike the private estate apps: this repo is public, so
+    # hosted minutes are free and unmetered, and no self-hosted runner is
+    # registered here (a job asking for one would queue forever).
+    #
+    # github-script rather than the `gh` CLI: the home runners used by the other
+    # apps do not have `gh` installed, and this job is otherwise a copy of
+    # theirs — one shape across the estate is worth more than saving a runner
+    # hop. It also removes the exit-127 "merge failed" that looked like a
+    # permissions problem.
     name: Auto-merge Dependabot PR
-    needs: build-test
+    needs: [build-test]
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.user.login == 'dependabot[bot]'
@@ -52,33 +60,61 @@ jobs:
       issues: write
     steps:
       - name: Squash-merge after green CI
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # An `actions/*` bump edits .github/workflows, and GitHub will never
-          # let GITHUB_TOKEN merge such a PR: the workflow-file privilege is not
-          # in the `permissions` key set (writing `workflows: write` makes this
-          # file invalid — it did, 2026-12-25) and cannot be granted to the
-          # Actions token at all. That is why actions/deploy-pages 4→5 (PR 34)
-          # sat green-but-unmergeable for a month. So the case is named, not
-          # guessed at: the PR gets a note, a human merges it, and the job stays
-          # green — a red job here would say "CI failed" when CI passed.
-          if gh pr diff "$PR_URL" --name-only | grep -q '^\.github/workflows/'; then
-            gh pr comment "$PR_URL" --body "Green, but this one needs a human:
-          it edits \`.github/workflows/\`, and GITHUB_TOKEN cannot merge a
-          workflow change. \`gh pr merge --squash --delete-branch\` when you get
-          a minute — everything else in the queue still merges itself."
-            echo "::notice::workflow change — left for a human"
-            exit 0
-          fi
-          if gh pr merge --squash --delete-branch "$PR_URL"; then
-            echo "Merged $PR_URL"
-          else
-            # Most likely a lockfile conflict with another Dependabot PR that
-            # merged first. Ask Dependabot to rebase; the rebase push
-            # re-triggers CI and this job runs again on the new head.
-            echo "Merge failed — asking Dependabot to rebase."
-            gh pr comment "$PR_URL" --body "@dependabot rebase"
-            exit 1
-          fi
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            const head = context.payload.pull_request.head.ref;
+
+            // An `actions/*` bump edits .github/workflows, and GitHub will not
+            // let GITHUB_TOKEN merge such a PR: the workflow-file privilege is
+            // not in the `permissions` key set (writing `workflows: write`
+            // makes the workflow invalid) and cannot be granted to the Actions
+            // token at all. So name it for a human and stay green — red would
+            // report "CI failed" when CI passed.
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number, per_page: 100,
+            });
+            const touchesWorkflows = files.some((f) =>
+              f.filename.startsWith('.github/workflows/')
+            );
+            if (touchesWorkflows) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: pull_number,
+                body: [
+                  'Green, but this one needs a human: it edits `.github/workflows/`,',
+                  'and `GITHUB_TOKEN` cannot merge a workflow change (the privilege',
+                  'is not grantable to the Actions token). `gh pr merge --squash',
+                  '--delete-branch` when you get a minute — everything else in the',
+                  'queue still merges itself.',
+                ].join(' '),
+              });
+              core.notice('workflow change — left for a human');
+              return;
+            }
+
+            try {
+              await github.rest.pulls.merge({
+                owner, repo, pull_number, merge_method: 'squash',
+              });
+              core.notice(`merged #${pull_number}`);
+            } catch (error) {
+              // Most likely a lockfile conflict with another Dependabot PR that
+              // merged first: ask for a rebase, which re-triggers CI and this
+              // job on the new head.
+              core.warning(`merge failed: ${error.message} — asking for a rebase`);
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: pull_number,
+                body: '@dependabot rebase',
+              });
+              core.setFailed(error.message);
+              return;
+            }
+
+            // Same behaviour as `--delete-branch`: tidy the head ref, ignore a
+            // refusal (dependabot may already have removed it).
+            await github.rest.git.deleteRef({
+              owner, repo, ref: `heads/${head}`,
+            }).catch(() => {});

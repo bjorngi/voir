@@ -92,7 +92,7 @@ function resyncRetryMs(): number {
  */
 function listCacheTtlMs(): number {
   return Number(
-    (process.env.VOIR_LIST_CACHE_TTL_MS ?? "10_000").replace(/_/g, ""),
+    (process.env.VOIR_LIST_CACHE_TTL_MS ?? "30_000").replace(/_/g, ""),
   );
 }
 

@@ -50,19 +50,28 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-      # Required for action bumps: a Dependabot PR that changes
-      # `uses: actions/x@vN` edits a file under .github/workflows, and merging
-      # one without this is refused with "refusing to allow a GitHub App to
-      # create or update workflow ... without `workflows` permission". Cost
-      # voir its actions/deploy-pages 4→5 bump (PR 34, 2026-11-30): green CI,
-      # merge impossible, the PR sat open for a month.
-      workflows: write
     steps:
       - name: Squash-merge after green CI
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # An `actions/*` bump edits .github/workflows, and GitHub will never
+          # let GITHUB_TOKEN merge such a PR: the workflow-file privilege is not
+          # in the `permissions` key set (writing `workflows: write` makes this
+          # file invalid — it did, 2026-12-25) and cannot be granted to the
+          # Actions token at all. That is why actions/deploy-pages 4→5 (PR 34)
+          # sat green-but-unmergeable for a month. So the case is named, not
+          # guessed at: the PR gets a note, a human merges it, and the job stays
+          # green — a red job here would say "CI failed" when CI passed.
+          if gh pr diff "$PR_URL" --name-only | grep -q '^\.github/workflows/'; then
+            gh pr comment "$PR_URL" --body "Green, but this one needs a human:
+          it edits \`.github/workflows/\`, and GITHUB_TOKEN cannot merge a
+          workflow change. \`gh pr merge --squash --delete-branch\` when you get
+          a minute — everything else in the queue still merges itself."
+            echo "::notice::workflow change — left for a human"
+            exit 0
+          fi
           if gh pr merge --squash --delete-branch "$PR_URL"; then
             echo "Merged $PR_URL"
           else

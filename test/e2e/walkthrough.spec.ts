@@ -32,7 +32,10 @@ import { expect, test, type Page } from "@playwright/test";
  *    before interacting, or clicks land on dead SSR buttons.
  */
 
-const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const ROOT = fileURLToPath(new URL("../..", import.meta.url)).replace(
+  /\/+$/,
+  "",
+);
 // bin/dev.mjs copies the pristine samples into dev-data/worktrees/ and
 // builds the fixture repos there (the samples themselves stay clean), so
 // these are the paths the agent registers and the UI shows.
@@ -404,6 +407,67 @@ test("tabs — Files and Changes render without sideways leak", async ({ page })
   await page.waitForLoadState("networkidle");
   await expect(page.locator("main")).toBeVisible();
   await expectNoHorizontalOverflow(page, "changes tab");
+});
+
+test("info — the agent-pinned board renders on the Info tab", async ({ page }) => {
+  // Pin entries the way the worktree's agent does (the MCP tools
+  // at /mcp — tested in test/folder-info.test.ts) — over the
+  // plain HTTP twin with the dev stack's known token (pinned in
+  // playwright.config.ts's webServer env; bin/dev.mjs's default
+  // alone is not enough, an inherited token would win). Upserts
+  // by key, so the three display projects walking this shared
+  // stack converge on the same board instead of stacking rows.
+  const pin = async (
+    entry: Record<string, string>,
+  ): Promise<void> => {
+    const res = await page.request.post("/api/folder-info", {
+      headers: { "x-voir-token": "dev-voir-info" },
+      data: { folder: FOLDER_A, ...entry },
+    });
+    expect(res.ok(), await res.text()).toBeTruthy();
+  };
+  await pin({
+    key: "test-env",
+    kind: "link",
+    label: "Test env",
+    value: "http://localhost:5173",
+    by: "walkthrough",
+  });
+  await pin({
+    key: "unit-tests",
+    kind: "state",
+    label: "Unit tests",
+    value: "12 passed",
+    by: "walkthrough",
+  });
+
+  await openSession(
+    page,
+    SHORT_A,
+    "What is Voir?",
+    "ACP-compatible coding agents",
+  );
+  await page.getByRole("link", { name: "Info" }).click();
+  await page.waitForLoadState("networkidle");
+
+  // Both entries render — label, value, provenance — and a link
+  // row is a real tappable anchor to the pinned URL. (exact: the
+  // empty state also says "test envs", which a substring match
+  // would happily pass on.)
+  await expect(page.getByText("Test env", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "http://localhost:5173" }),
+  ).toHaveAttribute("href", "http://localhost:5173");
+  await expect(page.getByText("12 passed")).toBeVisible();
+  await expect(page.getByText("walkthrough · now").first()).toBeVisible();
+
+  // The board survives switching away and back (folder-scoped,
+  // not chat state) and doesn't leak sideways on any display.
+  await expectNoHorizontalOverflow(page, "info tab");
+  await page.getByRole("link", { name: "Chat" }).click();
+  await page.waitForLoadState("networkidle");
+  await page.getByRole("link", { name: "Info" }).click();
+  await expect(page.getByText("Unit tests")).toBeVisible();
 });
 
 test("navigate — back to folders from a chat", async ({ page }) => {

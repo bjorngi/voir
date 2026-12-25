@@ -12,7 +12,7 @@ agents working ON voir itself.
 - `skills/voir-rich/SKILL.md` — the rich-content module registry
   (cards, charts, mermaid, sandboxes) with full schemas
 - `docs/` — design docs per subsystem (two-way, session-status,
-  images-and-share, search, sandbox, supervisor)
+  folder-info, images-and-share, search, sandbox, supervisor)
 - `bin/dev.mjs` header — the mock dev stack, and how it isolates itself
 
 ## Running

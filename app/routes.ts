@@ -17,6 +17,11 @@ export default [
   // Voir-local session status overlay (docs/session-status.md):
   // the "Working on" snapshot (GET) and status transitions (POST).
   route("api/session-status", "routes/api.session-status.tsx"),
+  // Folder Info boards (docs/folder-info.md): agent- and machine-
+  // pinned quick info per worktree. Plain HTTP for machines +
+  // the UI; /mcp is the agent's MCP server over the same store.
+  route("api/folder-info", "routes/api.folder-info.tsx"),
+  route("mcp", "routes/api.mcp.tsx"),
   // Cross-session search (docs/search.md) — the picker's search box.
   route("api/search", "routes/api.search.tsx"),
   // Navigation index for the phone menu (folders + sessions, fetched when

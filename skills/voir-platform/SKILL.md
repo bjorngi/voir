@@ -66,6 +66,32 @@ conversation. Retry on 503/timeout — the agent may be rebooting.
 - `POST /api/session-status` — `{ folder, sessionId, status: "active" |
   "archived" | "none" }` — the curation overlay.
 
+### Folder info — the Info board
+
+Each worktree has a persistent **Info board**: links (test/preview
+envs, dashboards, PRs), state (test/deploy status), notes — pinned by
+the folder's agent through **voir's MCP server** and shown on the
+**Info tab** (fourth tab in the session header). It survives sessions
+and restarts; keep it current as facts change.
+
+- **As the agent**: the `voir` MCP server is registered automatically
+  in voir-launched sessions (the extensions/voir-info extension does
+  it from `VOIR_UI_URL` + `VOIR_INFO_TOKEN` + `ACP_FOLDER` in your
+  spawn env). Tools: `set_info` (upsert by key), `clear_info`,
+  `get_info`. Read the board with `get_info` when resuming work.
+- **From scripts/machines** (token: `$VOIR_INFO_TOKEN`, same
+  `X-Voir-Token` header as the inbox):
+
+```
+GET  /api/folder-info?folder=<abs>          → { folder, entries }
+POST /api/folder-info                        (X-Voir-Token)
+{ "folder": "<abs>", "key": "test-env", "kind": "link",
+  "label": "Test env", "value": "http://…", "by": "cron" }
+{ "folder": "<abs>", "clear": true | "<key>" }
+```
+
+- Design + the MCP endpoint's own contract: `docs/folder-info.md`.
+
 ## What voir reads from you (capabilities)
 
 - **initialize**: `agentCapabilities.promptCapabilities.image` gates the

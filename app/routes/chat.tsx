@@ -6,6 +6,7 @@ import {
   activeSnapshot,
 } from "~/lib/sessions.server";
 import { sessionStatusStore } from "~/lib/session-status.server";
+import { folderInfoStore } from "~/lib/folder-info.server";
 import { diffFiles, diffSummary, type DiffResult } from "~/lib/diff.server";
 import { listFiles } from "~/lib/files.server";
 import { list as listTimeline } from "~/lib/timeline.server";
@@ -116,7 +117,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   // set, not the parsed route.
   const needAllSummaries =
     p.k === "folders" || !paths.includes(p.folder);
-  const needOwnSummary = p.k === "chat" || p.k === "files";
+  const needOwnSummary = p.k === "chat" || p.k === "files" || p.k === "info";
   const summaries = await Promise.all(
     states
       .filter(
@@ -225,6 +226,20 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     };
   }
 
+  if (p.k === "info") {
+    // The folder's Info board (docs/folder-info.md): quick info
+    // the worktree's agent (or machines) pinned — test env
+    // links, state, notes. Folder-scoped on purpose: the board
+    // outlives every session in the worktree.
+    return {
+      k: "info" as const,
+      folders: grouped,
+      folder,
+      fromSessionId: p.sessionId,
+      entries: folderInfoStore.getInfo(p.folder),
+    };
+  }
+
   // chat
   // Resolve the (path, sessionId) pair to its agent. Handles the
   // in-memory case, replays empty stubs, and probes each agent
@@ -268,6 +283,10 @@ export async function loader({ params, request }: Route.LoaderArgs) {
       // (docs/session-status.md).
       status: sessionStatusStore.getStatus(p.folder, session.id),
     },
+    // Whether the folder's Info board has entries (the Info
+    // tab's dot; docs/folder-info.md). Stamped per navigation —
+    // good enough for a hint; the Info view itself polls live.
+    hasInfo: folderInfoStore.getInfo(p.folder).length > 0,
     // "Attach to chat" hand-off from the Files tab: a relpath the
     // Composer seeds as an @-mention on mount, then strips from
     // the URL so reloads don't re-attach.

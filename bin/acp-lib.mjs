@@ -29,6 +29,50 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/**
+ * Load the voir repo's .env (dotenv-style, shell env wins) — the
+ * same file bin/server.ts loads. Called explicitly by the
+ * launchers (acp-spawn, the supervisor), never as an import side
+ * effect, so tests importing this module stay hermetic. Resolved
+ * from this file's own location — the launchers are voir's own
+ * bin/ scripts — and silently no-ops when the repo .env is absent
+ * (npm-installed copies).
+ *
+ * DELIBERATELY A WHITELIST, not "everything": acp-spawn falls back
+ * to env for its own flags (AGENT, NAME, UI, PORT, BIND, URL), so
+ * loading the server's whole .env would hijack launchers with the
+ * server's PORT (=9000) and friends. Only the values agents need
+ * in their spawn env belong here — today: VOIR_INFO_TOKEN, the
+ * folder-info write token (docs/folder-info.md).
+ */
+const REPO_ENV_KEYS = ["VOIR_INFO_TOKEN"];
+
+export function loadRepoEnv() {
+  const path = join(dirname(fileURLToPath(import.meta.url)), "..", ".env");
+  if (!existsSync(path)) return;
+  let raw;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    return;
+  }
+  for (const line of raw.split("\n")) {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trim());
+    if (!m || !REPO_ENV_KEYS.includes(m[1])) continue;
+    let value = m[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (!(m[1] in process.env)) process.env[m[1]] = value;
+  }
+}
 
 /**
  * A short generated agent name: `agent-<6 hex>`. Unique enough

@@ -309,6 +309,34 @@ export interface DiffSummary {
 }
 
 /**
+ * One pinned entry on a folder's Info board (docs/folder-info.md).
+ * Written by the worktree's agent over the voir MCP server
+ * (tools `set_info`/`clear_info`) or by machines over POST
+ * /api/folder-info — read by the Info tab and GET /api/folder-info.
+ * Folder-scoped on purpose: test envs and work state are
+ * worktree truth, so the board outlives every session in
+ * the folder. `key` is the upsert identity; `at`/`by` carry
+ * provenance (several sessions share one board).
+ */
+export type FolderInfoKind = "link" | "state" | "note";
+
+export interface FolderInfoEntry {
+  /** Upsert identity — a short slug, e.g. "test-env". */
+  key: string;
+  kind: FolderInfoKind;
+  /** Row title, e.g. "Test env". */
+  label: string;
+  /** Row body: the URL, the state word, or the note text. */
+  value: string;
+  /** Tappable href for links (kind="link" renders it when set). */
+  url?: string;
+  /** Epoch ms of the last write to this key. */
+  at: number;
+  /** Free-text provenance — who/what pinned it ("pi · auth bugfix"). */
+  by?: string;
+}
+
+/**
  * Voir's own label for a session (docs/session-status.md).
  * Agent truth (`session/list`) carries nothing of the sort,
  * so this lives in voir's overlay store

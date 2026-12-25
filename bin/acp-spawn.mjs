@@ -33,6 +33,7 @@
 import {
   launchAgent,
   createRegistrar,
+  loadRepoEnv,
   randomName,
 } from "./acp-lib.mjs";
 
@@ -147,6 +148,11 @@ Environment (used as fallback for the corresponding flag):
 }
 
 async function main() {
+  // The voir repo's .env (shell env wins — bin/server.ts loads
+  // the same file) so one-shot agents get the folder-info write
+  // token in their spawn env (VOIR_INFO_TOKEN; the voir-info
+  // extension needs it to register voir's MCP server).
+  loadRepoEnv();
   const opts = parseArgs(process.argv.slice(2));
   const folder = process.cwd();
 
@@ -176,6 +182,12 @@ async function main() {
     url: opts.url,
     sseLifetime: opts.sseLifetime,
     label: opts.name,
+    // VOIR_UI_URL + VOIR_INFO_TOKEN let env-gated agent
+    // extensions find the host (extensions/voir-info registers
+    // voir's MCP server from these; docs/folder-info.md). The
+    // token rides process.env inheritance; the URL the
+    // launcher owns.
+    env: opts.ui ? { VOIR_UI_URL: opts.ui } : {},
     onChildExit: (code, signal) => {
       if (shuttingDown) return;
       console.error(

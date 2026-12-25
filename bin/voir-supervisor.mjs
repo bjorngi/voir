@@ -43,7 +43,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { launchAgent, createRegistrar, randomName } from "./acp-lib.mjs";
+import { launchAgent, createRegistrar, loadRepoEnv, randomName } from "./acp-lib.mjs";
 
 const DEFAULT_API_PORT = 7420;
 const REREGISTER_INTERVAL_MS = 30_000;
@@ -240,6 +240,11 @@ class Supervisor {
       spec: cmd,
       cwd: entry.dir,
       label: key,
+      // VOIR_UI_URL + VOIR_INFO_TOKEN let env-gated agent
+      // extensions find the host (extensions/voir-info
+      // registers voir's MCP server from these; the token
+      // rides process.env inheritance).
+      env: { VOIR_UI_URL: this.ui },
       onChildExit: (code, signal) => this.onChildExit(key, code, signal),
     });
     const registrar = createRegistrar({
@@ -715,6 +720,12 @@ function printAgents(rows) {
 }
 
 async function main() {
+  // The voir repo's .env (shell env wins — the same file
+  // bin/server.ts loads) so supervised agents get the
+  // folder-info write token in their spawn env
+  // (VOIR_INFO_TOKEN; the voir-info extension registers voir's
+  // MCP server from it — docs/folder-info.md).
+  loadRepoEnv();
   const { flags, positional } = parseFlags(process.argv.slice(2));
   const [cmd] = positional;
   const paths = defaultPaths(flags);

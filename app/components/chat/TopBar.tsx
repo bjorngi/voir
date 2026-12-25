@@ -177,6 +177,29 @@ const ICON_CHANGES = (
     <line x1="4" y1="21" x2="20" y2="21" />
   </svg>
 );
+const ICON_INFO = (
+  <svg
+    width="15"
+    height="15"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <line x1="4" y1="21" x2="4" y2="14" />
+    <line x1="4" y1="10" x2="4" y2="3" />
+    <line x1="12" y1="21" x2="12" y2="12" />
+    <line x1="12" y1="8" x2="12" y2="3" />
+    <line x1="20" y1="21" x2="20" y2="16" />
+    <line x1="20" y1="12" x2="20" y2="3" />
+    <line x1="1" y1="14" x2="7" y2="14" />
+    <line x1="9" y1="8" x2="15" y2="8" />
+    <line x1="17" y1="16" x2="23" y2="16" />
+  </svg>
+);
 
 function ViewTab({
   href,
@@ -184,12 +207,15 @@ function ViewTab({
   icon,
   active,
   badge,
+  dot,
 }: {
   href: string;
   label: string;
   icon: ReactNode;
   active: boolean;
   badge?: ChangesBadge;
+  /** A bare "something is here" marker — the Info tab's entries. */
+  dot?: boolean;
 }) {
   return (
     <a
@@ -207,6 +233,9 @@ function ViewTab({
       {/* Labels from 480px: below that the icons carry the meaning and
           the width belongs to the context label. */}
       <span className="hidden [@media(min-width:480px)]:inline">{label}</span>
+      {dot && (
+        <span aria-hidden className="ml-0.5 h-1.5 w-1.5 rounded-full bg-blue-400" />
+      )}
       {badge && badge.files > 0 && (
         <>
           {/* The counts are informative but 70px wide; on a phone they cost
@@ -231,11 +260,14 @@ function ViewTabs({
   activeSessionId,
   active,
   changesBadge,
+  hasInfo,
 }: {
   folder: string;
   activeSessionId: string | null;
-  active: "chat" | "changes" | "files";
+  active: "chat" | "changes" | "files" | "info";
   changesBadge?: ChangesBadge;
+  /** Whether the folder's Info board has entries (blue dot). */
+  hasInfo?: boolean;
 }) {
   // Keep the session id in the tab URLs so switching tabs (and the
   // browser back button) returns to the same conversation.
@@ -260,6 +292,13 @@ function ViewTabs({
         icon={ICON_CHANGES}
         active={active === "changes"}
         badge={changesBadge}
+      />
+      <ViewTab
+        href={`${base}?view=info`}
+        label="Info"
+        icon={ICON_INFO}
+        active={active === "info"}
+        dot={hasInfo}
       />
     </nav>
   );
@@ -388,8 +427,9 @@ export function TopBar({
   tabs?: {
     folder: string;
     activeSessionId: string | null;
-    active: "chat" | "changes" | "files";
+    active: "chat" | "changes" | "files" | "info";
     changesBadge?: ChangesBadge;
+    hasInfo?: boolean;
   };
 }) {
   const [overflow, setOverflow] = useState(false);

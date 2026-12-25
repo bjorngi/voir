@@ -59,6 +59,15 @@ export default defineConfig({
     // overlay otherwise accumulates across runs — the archive test
     // would meet its own leftovers).
     command: "node bin/dev.mjs --port 9300 --fresh",
+    // Pin the folder-info write token (docs/folder-info.md). The
+    // walkthrough's info step posts with it, and bin/dev.mjs only
+    // defaults it — an inherited value wins, which is right for
+    // interactive use but wrong here: running the suite from a
+    // shell that already carries a token (a voir-spawned agent,
+    // a production .env export) would point the assertions at a
+    // stack that answers 401. Same isolation spirit as
+    // VOIR_DATA_DIR.
+    env: { VOIR_INFO_TOKEN: "dev-voir-info" },
     url: "http://127.0.0.1:9300/api/folders",
     // dev.mjs only reports "up" once both mock agents registered,
     // but this health URL answers as soon as vite listens —

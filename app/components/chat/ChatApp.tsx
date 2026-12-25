@@ -1,7 +1,8 @@
 /**
  * The app shell: header + (optional) tab bar + main view + picker overlay.
- * Renders one of four sub-views based on the loader data:
- * folders tree, sessions list, chat, or changes.
+ * Renders one of five sub-views based on the loader data:
+ * folders tree, sessions list, chat, changes, files, or the
+ * folder's Info board.
  */
 import { useEffect, useState } from "react";
 import type { ChatLoaderData } from "~/routes/chat";
@@ -18,6 +19,7 @@ import { ShareSheet } from "~/components/ShareSheet";
 import { SessionDebugButton } from "~/components/SessionDebugButton";
 import { ChangesView } from "~/components/ChangesView";
 import { FileExplorer } from "~/components/FileExplorer";
+import { InfoView } from "~/components/InfoView";
 import { ChatView } from "./ChatView";
 import { ShowBarButton, TopBar, type ChangesBadge } from "./TopBar";
 import type { ConnState } from "./ChatView";
@@ -125,11 +127,11 @@ export function ChatApp({ data }: { data: ChatLoaderData }) {
   };
 
   // The tab bar lives between the header and the body for
-  // chat, files and changes. Sessions-list and root views don't
+  // chat, files, changes and info. Sessions-list and root views don't
   // have one — a tab bar on the root would be misleading (the
   // tabs are per-folder).
   const showTabs =
-    data.k === "chat" || data.k === "changes" || data.k === "files";
+    data.k === "chat" || data.k === "changes" || data.k === "files" || data.k === "info";
   // One bar carries the context: which conversation you are in, and on
   // wide screens the folder it lives in. List views fall back to the
   // folder's short path.
@@ -144,7 +146,7 @@ export function ChatApp({ data }: { data: ChatLoaderData }) {
   const busy = data.k === "chat" ? data.session.busy : undefined;
 
   const changesBadge: ChangesBadge | undefined =
-    data.k === "chat" || data.k === "files"
+    data.k === "chat" || data.k === "files" || data.k === "info"
       ? data.folder.diffSummary
         ? {
             additions: data.folder.diffSummary.additions,
@@ -160,6 +162,17 @@ export function ChatApp({ data }: { data: ChatLoaderData }) {
               files: data.diff.summary.files,
             }
           : undefined
+        : undefined;
+
+  // Whether the folder's Info board carries entries (the Info
+  // tab's blue dot). Known on the info view (its loader read the
+  // board) and on chat (stamped alongside the session data) —
+  // refreshed per navigation; the Info view itself polls live.
+  const hasInfo =
+    data.k === "info"
+      ? data.entries.length > 0
+      : data.k === "chat"
+        ? data.hasInfo
         : undefined;
 
   return (
@@ -212,8 +225,11 @@ export function ChatApp({ data }: { data: ChatLoaderData }) {
                     ? "chat"
                     : data.k === "files"
                       ? "files"
-                      : "changes",
+                      : data.k === "info"
+                        ? "info"
+                        : "changes",
                 changesBadge,
+                hasInfo,
               }
             : undefined
         }
@@ -251,6 +267,7 @@ export function ChatApp({ data }: { data: ChatLoaderData }) {
           />
         )}
         {data.k === "files" && <FileExplorer data={data} />}
+        {data.k === "info" && <InfoView data={data} />}
 
         {pickerOpen && (
           <Picker active={activeRows} onClose={() => setPickerOpen(false)} />

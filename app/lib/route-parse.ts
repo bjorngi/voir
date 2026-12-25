@@ -1,5 +1,5 @@
 /**
- * Parses the splat route param of `/f/*` into one of five chat
+ * Parses the splat route param of `/f/*` into one of six chat
  * route states:
  *
  *   - "folders":  the root / index view
@@ -7,8 +7,9 @@
  *   - "chat":     a single session inside a folder
  *   - "changes":  the combined worktree diff + snapshot history
  *   - "files":    read-only file explorer for the folder
+ *   - "info":     the folder's Info board (docs/folder-info.md)
  *
- * The `?view=changes|files` query param turns a sessions or chat
+ * The `?view=changes|files|info` query param turns a sessions or chat
  * URL into that view for the same folder. The current session id
  * (if any) is preserved so the tab bar can return the user to
  * the chat they came from.
@@ -24,7 +25,8 @@ export type ChatRoute =
   | { k: "sessions"; folder: string }
   | { k: "chat"; folder: string; sessionId: string }
   | { k: "changes"; folder: string; sessionId: string | null }
-  | { k: "files"; folder: string; sessionId: string | null };
+  | { k: "files"; folder: string; sessionId: string | null }
+  | { k: "info"; folder: string; sessionId: string | null };
 
 export function parseRoute(
   splat: string | undefined,
@@ -33,6 +35,7 @@ export function parseRoute(
   if (!splat) return { k: "folders" };
   const wantChanges = view === "changes" || view === "diff" || view === "timeline";
   const wantFiles = view === "files" || view === "browser";
+  const wantInfo = view === "info" || view === "board";
   const parts = splat.split("/");
   const sIdx = parts.indexOf("s");
   if (sIdx === -1) {
@@ -41,7 +44,9 @@ export function parseRoute(
       ? { k: "changes", folder, sessionId: null }
       : wantFiles
         ? { k: "files", folder, sessionId: null }
-        : { k: "sessions", folder };
+        : wantInfo
+          ? { k: "info", folder, sessionId: null }
+          : { k: "sessions", folder };
   }
   // The "s" segment must be the second-to-last: .../s/<id>.
   // Anything else is a malformed URL; treat as root.
@@ -52,5 +57,7 @@ export function parseRoute(
     ? { k: "changes", folder, sessionId }
     : wantFiles
       ? { k: "files", folder, sessionId }
-      : { k: "chat", folder, sessionId };
+      : wantInfo
+        ? { k: "info", folder, sessionId }
+        : { k: "chat", folder, sessionId };
 }

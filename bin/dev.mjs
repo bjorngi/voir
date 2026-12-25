@@ -135,6 +135,14 @@ if (!opts.telemetry) {
   );
 }
 
+// The folder-info write token (docs/folder-info.md): the dev
+// stack gets a KNOWN default so /mcp and POST /api/folder-info
+// are exercisable out of the box (the e2e walkthrough pins
+// entries with it). An exported value or the repo .env wins —
+// this only fills the gap. Production sets a real one in .env
+// (see .env.example).
+process.env.VOIR_INFO_TOKEN ??= "dev-voir-info";
+
 function materializeWorktree(fixture) {
   const src = join(ROOT, "dev-data", fixture.dir);
   const dst = join(WORKTREES, fixture.dir);

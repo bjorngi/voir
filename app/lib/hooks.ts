@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import type { ActivityRow, SessionStatus } from "~/lib/chat-types";
+import type { ActivityRow, FolderInfoEntry, SessionStatus } from "~/lib/chat-types";
 
 /**
  * POST a status transition to /api/session-status. Fire-and-
@@ -79,6 +79,57 @@ export function useSessionStatus(seed?: ActivityRow[]) {
   }, []);
 
   return { rows, unstar };
+}
+
+const FOLDER_INFO_POLL_MS = 2000;
+
+/**
+ * One folder's Info board (docs/folder-info.md), polled live
+ * while the Info tab is mounted and the document is visible —
+ * the same poll-vs-SSE call useSessionStatus documents: tiny
+ * payload, transitions are minutes apart, and a global SSE
+ * channel would need broadcast machinery for ~0s freshness the
+ * board doesn't need. Seeded from the chat loader so the
+ * first paint is server-rendered.
+ */
+export function useFolderInfo(
+  folder: string,
+  seed: FolderInfoEntry[],
+): FolderInfoEntry[] {
+  const [entries, setEntries] = useState<FolderInfoEntry[]>(seed);
+  const visible = usePageVisible();
+
+  // Re-seed when the loader hands us fresh data (navigation).
+  useEffect(() => {
+    setEntries(seed);
+  }, [seed]);
+
+  useEffect(() => {
+    if (!visible) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await fetch(
+          `/api/folder-info?folder=${encodeURIComponent(folder)}`,
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { entries?: FolderInfoEntry[] };
+        if (!cancelled && Array.isArray(data.entries)) {
+          setEntries(data.entries);
+        }
+      } catch {
+        // Server restart / flaky network: the next tick retries.
+      }
+    };
+    void tick(); // immediate on (re)becoming visible
+    const id = setInterval(tick, FOLDER_INFO_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [visible, folder]);
+
+  return entries;
 }
 
 /**

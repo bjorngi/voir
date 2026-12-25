@@ -328,7 +328,11 @@ inline-reply action on supporting browsers) and
 see [docs/images-and-share.md](./docs/images-and-share.md)).
 Machine-initiated conversations arrive via
 `POST /api/inbox` — the design and its production use are in
-[docs/two-way.md](./docs/two-way.md).
+[docs/two-way.md](./docs/two-way.md). Each worktree also carries a
+persistent, agent-maintained **Info board** (links, test state,
+notes — visible as the fourth session tab): the agent updates it
+through voir's own MCP server, scripts via `POST /api/folder-info` —
+see [docs/folder-info.md](./docs/folder-info.md).
 
 ## Voice
 
@@ -407,7 +411,9 @@ Three voice affordances, in increasing ambition:
 
 Voir is **not secured**. Out of the box it:
 
-- has **no authentication** on any endpoint,
+- has **no authentication** on any endpoint (the two machine-write
+  lanes — `POST /api/inbox` and the folder-info board — take a shared
+  token from `.env`, which gates writes, not reads),
 - binds the dev server to **loopback + your Tailscale interface**
   (see `vite.config.ts` — `npm run dev` is reachable from the same
   machine and from your tailnet, e.g. your phone; nothing is bound

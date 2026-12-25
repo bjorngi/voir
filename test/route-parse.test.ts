@@ -30,6 +30,28 @@ test("parseRoute: legacy ?view=diff maps to changes for that folder", () => {
   });
 });
 
+test("parseRoute: folder + ?view=info → the folder's Info board", () => {
+  assert.deepEqual(parseRoute("home/me/proj", "info"), {
+    k: "info",
+    folder: "/home/me/proj",
+    sessionId: null,
+  });
+  // legacy alias, same spirit as diff/timeline for changes
+  assert.deepEqual(parseRoute("home/me/proj", "board"), {
+    k: "info",
+    folder: "/home/me/proj",
+    sessionId: null,
+  });
+});
+
+test("parseRoute: folder/s/<id>?view=info → info that preserves the session id", () => {
+  assert.deepEqual(parseRoute("home/me/proj/s/abc-123", "info"), {
+    k: "info",
+    folder: "/home/me/proj",
+    sessionId: "abc-123",
+  });
+});
+
 test("parseRoute: folder/s/<id> → chat for that session", () => {
   assert.deepEqual(parseRoute("home/me/proj/s/abc-123", null), {
     k: "chat",

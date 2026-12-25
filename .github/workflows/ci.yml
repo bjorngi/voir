@@ -50,6 +50,13 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      # Required for action bumps: a Dependabot PR that changes
+      # `uses: actions/x@vN` edits a file under .github/workflows, and merging
+      # one without this is refused with "refusing to allow a GitHub App to
+      # create or update workflow ... without `workflows` permission". Cost
+      # voir its actions/deploy-pages 4→5 bump (PR 34, 2026-11-30): green CI,
+      # merge impossible, the PR sat open for a month.
+      workflows: write
     steps:
       - name: Squash-merge after green CI
         env:

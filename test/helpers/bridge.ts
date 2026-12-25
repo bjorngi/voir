@@ -34,6 +34,7 @@ export function spawnBridge(
   folder: string,
   fixture: string,
   name = "it",
+  opts: { extraArgs?: string[]; env?: Record<string, string> } = {},
 ): Promise<Bridge> {
   const child = spawn(
     process.execPath,
@@ -46,8 +47,16 @@ export function spawnBridge(
       "--ui",
       "http://127.0.0.1:1",
       "--no-register",
+      ...(opts.extraArgs ?? []),
     ],
-    { cwd: folder, stdio: ["ignore", "pipe", "pipe"] },
+    // `env` seeds fixture knobs (e.g. HANGING_LIST_FAIL_N) from the
+    // test that spawns it, instead of a module-level constant shared
+    // by every test in the file.
+    {
+      cwd: folder,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, ...(opts.env ?? {}) },
+    },
   );
   return new Promise<Bridge>((resolve, reject) => {
     const timer = setTimeout(

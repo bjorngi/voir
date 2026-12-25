@@ -228,6 +228,24 @@ it. Everything resolved through `findOrLoadSession` clears it.
 - `waiting` is technically true forever once a turn ends.
   Staleness is carried by `lastActivityAt` ("waiting · 3h
   ago"), not by dropping the pill.
+- A **leg outage can strand both claim shapes** in `working`
+  forever: a `session/prompt` POST held across an unreachable
+  window (devbox suspend, network partition, bridge restart)
+  can never deliver its response afterwards — half-open socket,
+  or a bridge process that is simply gone — so runPrompt's
+  finally never runs; an inferred claim's release signal
+  (`running: false`) is lost with the same outage. The resync
+  (the funnel every healing event runs through: heartbeat
+  recovery, stream reconnect, fence switch) therefore abandons
+  both shapes on entry (`abandonStaleClaims` in
+  `sessions.server.ts`), before anything that can fail. The one
+  false-release risk — a resync firing while a POST leg was
+  actually still healthy — self-heals: live chunks re-claim
+  busy. A zombie RPC that somehow settles late stays silent via
+  the per-claim epoch guard, so it can't eat a newer turn's
+  claim. A resync whose `session/list` still fails retries a
+  bounded number of times instead of waiting for the next
+  outage.
 
 ## Semantics
 

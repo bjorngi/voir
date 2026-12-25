@@ -55,6 +55,17 @@ import type {
 const HEARTBEAT_TIMEOUT_MS = 60_000;
 const HEARTBEAT_INTERVAL_MS = 10_000;
 
+// Resync retry: a resync whose session/list fails (a still-
+// flaky leg) must not leave the folder unreconciled until the
+// next outage — retry a bounded number of times, spaced. The
+// spacing is env-overridable so tests can shrink it.
+const RESYNC_RETRY_ATTEMPTS = 3;
+const RESYNC_RETRY_MS_DEFAULT = 30_000;
+function resyncRetryMs(): number {
+  const n = Number(process.env.VOIR_RESYNC_RETRY_MS);
+  return Number.isFinite(n) && n > 0 ? n : RESYNC_RETRY_MS_DEFAULT;
+}
+
 /** How long a `session/list` response stays fresh (per agent).
  *
  * The agent-side list is a scan of its whole session store —
@@ -1022,6 +1033,14 @@ class SessionManager {
     // session stays "busy" until every queued prompt has run
     // to completion.
     session.inFlightPrompts = (session.inFlightPrompts ?? 0) + 1;
+    // Stamp the claim with the session's claim epoch. If a resync
+    // abandons it while the RPC is in flight (see
+    // abandonStaleClaims), the epoch bumps and this runPrompt's
+    // settle paths know to stay silent: the claim is already
+    // zeroed, and a late-arriving response must not decrement a
+    // newer turn's counters or clobber the busy state that may
+    // now belong to someone else.
+    const claimEpoch = session.claimEpoch ?? 0;
     if (!session.busy) {
       session.busy = true;
       this.broadcast(session, {
@@ -1032,7 +1051,7 @@ class SessionManager {
         at: Date.now(),
       });
     }
-    void this.runPrompt(state, session, content);
+    void this.runPrompt(state, session, content, claimEpoch);
   }
 
   /**
@@ -1048,6 +1067,7 @@ class SessionManager {
     state: FolderState,
     session: SessionState,
     content: ContentBlock[],
+    claimEpoch: number,
   ): Promise<void> {
     const client = this.requireClient(state);
     const turnDone = this.waitForTurnEnd(session.id);
@@ -1083,18 +1103,27 @@ class SessionManager {
         },
         () => {},
       );
-      const sysMsg: ChatMessage = {
-        id: cryptoRandom(),
-        role: "system",
-        kind: "info",
-        text: `Turn ended: ${res.stopReason}`,
-        at: Date.now(),
-      };
-      this.closeStreamingMessages(session);
-      session.messages.push(sysMsg);
-      this.broadcast(session, sysMsg);
+      const turnEndsHere = claimEpoch === (session.claimEpoch ?? 0);
+      if (turnEndsHere) {
+        const sysMsg: ChatMessage = {
+          id: cryptoRandom(),
+          role: "system",
+          kind: "info",
+          text: `Turn ended: ${res.stopReason}`,
+          at: Date.now(),
+        };
+        this.closeStreamingMessages(session);
+        session.messages.push(sysMsg);
+        this.broadcast(session, sysMsg);
+      }
     } catch (err) {
       this.closeStreamingMessages(session);
+      // An abandoned claim's error is about a turn whose
+      // bookkeeping no longer exists — often hours stale by the
+      // time a wedged socket finally gives up. Don't scar the
+      // (already replayed) transcript with it; the finally below
+      // stays quiet for the same reason.
+      if (claimEpoch !== (session.claimEpoch ?? 0)) return;
       const errMsg: ChatMessage = {
         id: cryptoRandom(),
         role: "system",
@@ -1106,6 +1135,20 @@ class SessionManager {
       this.broadcast(session, errMsg);
     } finally {
       await Promise.race([turnDone, sleep(1500)]);
+      // The claim was abandoned by a resync while this RPC was
+      // in flight (abandonStaleClaims): the agent leg was
+      // provably unreachable across an outage, so this
+      // response is undeliverable — or if one arrives anyway
+      // (the abandon was a false positive), the replay has
+      // already rebuilt the transcript and live chunks have
+      // re-claimed busy for whatever is genuinely running.
+      // Stay silent in both cases: decrementing would eat a
+      // newer turn's claim, and a busy:false broadcast would
+      // clobber a busy state that may belong to someone else.
+      if (claimEpoch !== (session.claimEpoch ?? 0)) {
+        this.closeStreamingMessages(session);
+        return;
+      }
       // Decrement the in-flight counter. If there are still
       // other queued prompts running, the session stays busy.
       // Only the last `runPrompt` to finish clears the busy
@@ -1774,6 +1817,64 @@ class SessionManager {
   // -- Resync -----------------------------------------------------------
 
   /**
+   * Drop busy claims that can no longer be told the truth, at
+   * the moment an agent leg heals.
+   *
+   * `session/prompt` never times out (see NEVER_TIMING_OUT_METHODS
+   * in acp-client) — turns legitimately run for minutes. But a
+   * prompt POST held across an unreachable window (devbox
+   * suspend, network partition, bridge restart — anything that
+   * flipped the heartbeat to degraded or dropped the SSE stream)
+   * can never deliver its response afterwards: the connection is
+   * half-open forever, or the bridge process that held it is
+   * gone. runPrompt's finally then never runs, `inFlightPrompts`
+   * never drains, and the session reads "working" forever — the
+   * stuck-active-state bug this guards against. A resync is
+   * exactly the proof that such a window happened: it only runs
+   * after a leg was provably unreachable (heartbeat recovery,
+   * stream reconnect, fence switch). Every prompt in flight
+   * against this folder at that moment is a zombie: zero the
+   * claims and orphan the RPCs by bumping claimEpoch, so their
+   * late finallys stay silent.
+   *
+   * Inferred busy (maybeClaimInferredBusy) has the same exposure
+   * one step later: its release signal (`_meta.piAcp.running:
+   * false`) was lost in the outage, so the claim can outlive the
+   * turn by hours. Release it too — if the agent is genuinely
+   * still mid-turn, live chunks arriving after the resync's
+   * replay re-claim it (see loadSession), so a false release
+   * self-heals.
+   *
+   * Runs BEFORE the session/list in resyncFolder, deliberately:
+   * even when that list call fails (a still-wedged bridge), the
+   * "working" lie is already gone from every snapshot and UI.
+   */
+  private abandonStaleClaims(state: FolderState) {
+    for (const session of state.sessions.values()) {
+      if ((session.inFlightPrompts ?? 0) > 0) {
+        session.claimEpoch = (session.claimEpoch ?? 0) + 1;
+        session.inFlightPrompts = 0;
+        session.inferredBusy = false;
+        session.busy = false;
+        session.queueDepth = 0;
+        this.broadcast(session, {
+          id: cryptoRandom(),
+          role: "system",
+          kind: "busy",
+          busy: false,
+          at: Date.now(),
+        });
+        this.broadcast(
+          session,
+          this.controlMessage({ type: "queueDepth", depth: 0 }),
+        );
+      } else {
+        this.clearInferredBusy(session);
+      }
+    }
+  }
+
+  /**
    * Reconcile a folder's in-memory session state with agent
    * truth after a healing event: the SSE stream reconnected
    * after a drop, or the heartbeat recovered from `degraded`.
@@ -1785,18 +1886,26 @@ class SessionManager {
    * message.
    *
    * Replays every held session, not just busy ones: a turn that
-   * ran during the outage settles its prompt RPC through the
-   * error path (POST failed too), which leaves busy=false on a
-   * transcript that is now missing the agent's reply. Stale
-   * state must never be served to a reconnecting viewer as a
-   * snapshot, and "not busy" is not proof of "unchanged".
+   * ran during the outage settles its prompt RPC either through
+   * the error path (POST failed too) — leaving busy=false on a
+   * transcript now missing the agent's reply — or not at all,
+   * when the POST went half-open across the outage and will
+   * never settle (see abandonStaleClaims, which zeroes those
+   * claims on entry). Stale state must never be served to a
+   * reconnecting viewer as a snapshot, and "not busy" is not
+   * proof of "unchanged".
    */
-  private async resyncFolder(state: FolderState) {
+  private async resyncFolder(state: FolderState, attempt = 0) {
     const key = agentKey(state.path, state.agentName);
     const client = this.clients.get(key);
     if (!client) return;
     if (this.resyncInFlight.has(key)) return;
     this.resyncInFlight.add(key);
+    // The leg was provably unreachable — that is what triggers a
+    // resync — so busy claims held for this folder predate the
+    // outage and can no longer be settled or released by their
+    // owners. Drop them before anything below can fail.
+    this.abandonStaleClaims(state);
     if (process.env.DEBUG)
       console.log(`[resync] ${state.path} (${identityOf(state)}): start`);
     try {
@@ -1813,6 +1922,20 @@ class SessionManager {
         console.warn(
           `[resync] ${state.path}: session/list failed: ${(err as Error).message}`,
         );
+        // A failed resync used to leave the folder unreconciled
+        // until the NEXT outage — a flaky leg after the Dec 17
+        // devbox suspend left stale transcripts behind exactly
+        // this way. Retry with spacing while the leg stays
+        // healthy; a fresh outage re-triggers a full resync on
+        // its own, so a bounded number of attempts is enough.
+        if (attempt < RESYNC_RETRY_ATTEMPTS) {
+          const t = setTimeout(() => {
+            if (this.folders.get(key)?.status === "ok") {
+              void this.resyncFolder(state, attempt + 1);
+            }
+          }, resyncRetryMs());
+          t.unref();
+        }
         return;
       }
       // loadSession has an activeSessionId side effect; keep the
@@ -1937,6 +2060,17 @@ export interface SessionState {
    * metadata), not from this counter.
    */
   inFlightPrompts?: number;
+  /**
+   * Monotonic counter, bumped by abandonStaleClaims every time
+   * a resync zeroed this session's in-flight prompt claims (the
+   * agent leg was unreachable across an outage, so those RPCs
+   * can never settle). A runPrompt whose settle path sees a
+   * different epoch than the one it captured at send time knows
+   * its claim was abandoned and stays silent — no decrement,
+   * no busy:false broadcast — so a late-settling zombie can't
+   * eat a newer turn's claim.
+   */
+  claimEpoch?: number;
   /**
    * True when `busy` was claimed from transcript evidence rather
    * than owned by a runPrompt call: live (non-replay) agent

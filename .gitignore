@@ -13,6 +13,9 @@ build
 dev-data/push-subscriptions.json
 # Session status store (the "Working on" shortlist)
 dev-data/session-status.json
+# Folder info boards (docs/folder-info.md) — worktree truth the agents
+# maintain; runtime state like the stores above, not a fixture.
+dev-data/folder-info.json
 # Image uploads + share-target staging (docs/images-and-share.md)
 dev-data/uploads/
 dev-data/shares.json

@@ -1,6 +1,10 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import webpush from "web-push";
+// web-push 4 is ESM with named exports only (no default export), while
+// v3 was CJS with a default. A namespace import names the same members
+// on both, so this line is the whole migration for what we use:
+// setVapidDetails + sendNotification (+ WebPushError's statusCode).
+import * as webpush from "web-push";
 
 /**
  * Web Push (RFC 8291 + VAPID RFC 8292) server plumbing.

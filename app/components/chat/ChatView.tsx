@@ -486,6 +486,7 @@ export function ChatView({
     setBargeIn: setVoiceBargeIn,
     setSounds: setVoiceSounds,
     setKeepAwake: setVoiceKeepAwake,
+    setMode: setVoiceMode,
   } = useVoicePrefs();
   // Latest-value ref: playMessage reads the voice prefs at call
   // time without depending on them — a dep would churn its
@@ -493,6 +494,13 @@ export function ChatView({
   // re-parse, selection loss) the whole transcript.
   const voicePrefsRef = useRef(voicePrefs);
   voicePrefsRef.current = voicePrefs;
+  // Walk-n-talk (`?walk=1`): ramble dictation instead of VAD-ended
+  // turns, and the earbud buttons own the transport. Read after mount
+  // so SSR and hydration agree — the server sees no search string.
+  const [walk, setWalk] = useState(false);
+  useEffect(() => {
+    setWalk(new URLSearchParams(window.location.search).get("walk") === "1");
+  }, []);
   const voice = useVoiceMode({
     busy,
     ttsSpeaking: () => tts.speaking(),
@@ -502,10 +510,17 @@ export function ChatView({
     sounds: voicePrefs.sounds,
     keepAwake: voicePrefs.keepAwake,
     bargeIn: voicePrefs.bargeIn,
+    ramble: voicePrefs.mode === "ramble" || walk,
     onSend: async (text) => {
       const body = new FormData();
       body.set("intent", "send");
-      body.set("payload", JSON.stringify({ text, resources: [] }));
+      // A turn that arrived by voice is answered for the ear: the
+      // directive rides the prompt (composer-payload.ts) and the
+      // transcript never shows it. Typing still gets rich markdown.
+      body.set(
+        "payload",
+        JSON.stringify({ text, resources: [], medium: "voice" }),
+      );
       const res = await fetch(sessionUrl(folder.path, initial.id), {
         method: "post",
         body,
@@ -541,6 +556,53 @@ export function ChatView({
     }
     prevActiveRef.current = voice.active;
   }, [voice.active, voiceActive, onVoiceActiveChange]);
+
+  // The turn loop owns the earbud buttons (and the lock-screen
+  // transport) while it is running: one button, always "stop what is
+  // happening". Unclaimed commands fall through to narration's own
+  // transport, so the same hardware works with walk mode off.
+  useEffect(() => {
+    tts.setCommandHandler((cmd) => {
+      if (cmd === "play" || cmd === "pause") {
+        if (tts.paused) {
+          tts.resume();
+          return true;
+        }
+        if (tts.speaking()) {
+          tts.pause();
+          return true;
+        }
+        // Nothing playing and a ramble in progress → send it.
+        if (voice.active && voice.draft.trim()) {
+          voice.sendNow();
+          return true;
+        }
+        return false;
+      }
+      if (cmd === "next") {
+        // Abandon the rest of this reply. (The heard cursor is
+        // reported from here once the /heard endpoint lands.)
+        if (tts.speaking() || tts.paused) {
+          tts.cancel();
+          return true;
+        }
+        return false;
+      }
+      return false;
+    });
+    return () => tts.setCommandHandler(null);
+  }, [tts, tts.paused, voice.active, voice.draft, voice.sendNow]);
+
+  // Walk mode holds a (near-inaudible) loop open for the whole session:
+  // media buttons go to the app that last played audio, so without it
+  // the earbud press never reaches us between replies. Depends on
+  // voice.active so the first start lands on the Voice tap (a gesture —
+  // play() is blocked without one).
+  const walkLoop = voicePrefs.mode === "ramble" || walk;
+  useEffect(() => {
+    tts.setHoldOpen(walkLoop && voice.active);
+    return () => tts.setHoldOpen(false);
+  }, [tts, walkLoop, voice.active]);
 
   // ---------------------------------------------------------------------
   // Spoken replies (TTS): narrate agent text messages as they
@@ -837,6 +899,7 @@ export function ChatView({
           voice={voice}
           tts={tts}
           prefs={voicePrefs}
+          setMode={setVoiceMode}
           setTtsVoice={setVoiceTtsVoice}
           setTtsSpeed={setVoiceTtsSpeed}
           setNarrate={setVoiceNarrate}

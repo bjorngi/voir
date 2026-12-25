@@ -13,7 +13,7 @@ import { useEffect, useState } from "react";
 import type { VoiceHandle } from "~/lib/use-voice";
 import { REVIEW_MS } from "~/lib/use-voice";
 import type { Tts } from "~/lib/use-tts";
-import type { AutoSend, VoicePrefs } from "~/lib/voice-settings";
+import type { AutoSend, VoiceMode, VoicePrefs } from "~/lib/voice-settings";
 import { VoiceSettings, SettingsToggle } from "./VoiceSettings";
 
 const STATUS: Record<VoiceHandle["phase"], string> = {
@@ -38,6 +38,7 @@ export function VoicePanel({
   setBargeIn,
   setSounds,
   setKeepAwake,
+  setMode,
 }: {
   voice: VoiceHandle;
   tts: Tts;
@@ -50,6 +51,9 @@ export function VoicePanel({
   setBargeIn: (v: boolean) => void;
   setSounds: (v: boolean) => void;
   setKeepAwake: (v: boolean) => void;
+  /** Conversation shape (see VoicePrefs.mode). Persisted, read live by
+   *  the hook — switching applies from the next turn. */
+  setMode: (v: VoiceMode) => void;
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -91,11 +95,20 @@ export function VoicePanel({
     !voice.paused &&
     (voice.phase === "listening" || voice.phase === "reviewing");
   const manualReview = voice.phase === "reviewing" && autoSendMs === 0;
+  // Ramble mode: there is no review phase to hang Send off, so offer it
+  // as soon as there is a draft. Same button, same meaning — it is the
+  // one thing the earbud press does when it reaches us.
+  const rambleSend =
+    prefs.mode === "ramble" &&
+    voice.phase === "listening" &&
+    voice.draft.trim().length > 0;
 
   const hint = voice.paused
     ? "Mic paused — tap the orb or Resume to keep talking"
     : voice.phase === "listening"
-      ? "Pause when you're done — it sends itself. Tap Done to exit."
+      ? prefs.mode === "ramble"
+        ? "Talking — press Send (or the earbud) when you're done."
+        : "Pause when you're done — it sends itself. Tap Done to exit."
       : manualReview
         ? "Ready to send — or keep talking to continue"
         : voice.phase === "reviewing"
@@ -133,6 +146,14 @@ export function VoicePanel({
           >
             {voice.paused ? "Resume" : "Pause"}
           </button>
+          {tts.holdingOpen && (
+            <span
+              className="border border-emerald-500/40 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-emerald-300/90"
+              title="Earbud play/pause reaches voir"
+            >
+              earbud
+            </span>
+          )}
           <SettingsToggle
             open={settingsOpen}
             onToggle={() => setSettingsOpen((v) => !v)}
@@ -144,6 +165,41 @@ export function VoicePanel({
           >
             Done
           </button>
+        </div>
+
+        {/* Conversation shape. Asked here because the mic panel is
+            where a voice session already starts — no flag to hunt for.
+            Turn: a pause ends the turn (dictating at a desk).
+            Walk: silence never sends; you press. */}
+        <div className="flex gap-2">
+          {(
+            [
+              { id: "turn", label: "Turn", hint: "a pause sends" },
+              { id: "ramble", label: "Walk", hint: "press to send" },
+            ] as const
+          ).map((m) => {
+            const on = prefs.mode === m.id;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setMode(m.id)}
+                className={
+                  "flex-1 border px-2 py-1.5 text-left transition-colors " +
+                  (on
+                    ? "border-amber-400/60 bg-amber-400/5 text-amber-200"
+                    : "border-neutral-800 text-neutral-400 active:bg-neutral-800")
+                }
+              >
+                <span className="block font-mono text-[11px] uppercase tracking-wider">
+                  {m.label}
+                </span>
+                <span className="block font-mono text-[10px] text-neutral-500">
+                  {m.hint}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         {/* Settings drawer — the shared VoiceSettings (also the
@@ -184,6 +240,13 @@ export function VoicePanel({
               voice.resume();
               return;
             }
+            // Walk mode: the big control is Send, not Stop — the same
+            // thing the earbud press does, so a pocket tap cannot
+            // silently throw the ramble away.
+            if (rambleSend) {
+              voice.sendNow();
+              return;
+            }
             if (voice.phase === "reviewing") voice.editNow();
             else if (voice.phase === "thinking" || voice.phase === "speaking")
               voice.bargeIn();
@@ -212,8 +275,8 @@ export function VoicePanel({
           />
         </button>
 
-        {/* Manual review: Send / Edit buttons. */}
-        {manualReview && (
+        {/* Manual review, or a ramble waiting to be sent: Send / Edit. */}
+        {(manualReview || rambleSend) && (
           <div className="flex gap-2">
             <button
               type="button"

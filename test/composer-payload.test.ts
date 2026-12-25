@@ -7,6 +7,8 @@ import {
   parseComposerPayload,
   imageWireBlocks,
   rewriteImageMarkers,
+  mediumDirective,
+  stripMediumMarker,
 } from "../app/lib/composer-payload";
 import type { ImageRef } from "../app/lib/chat-types";
 
@@ -48,8 +50,8 @@ test("parseComposerPayload: text, resources and image ids", () => {
 });
 
 test("parseComposerPayload: empty, invalid and missing", () => {
-  assert.deepEqual(parseComposerPayload(null), { blocks: [], imageIds: [] });
-  assert.deepEqual(parseComposerPayload(""), { blocks: [], imageIds: [] });
+  assert.deepEqual(parseComposerPayload(null), { blocks: [], imageIds: [], medium: "text" });
+  assert.deepEqual(parseComposerPayload(""), { blocks: [], imageIds: [], medium: "text" });
   assert.equal(parseComposerPayload("{nope"), null);
   assert.equal(parseComposerPayload("42"), null);
   // images-only payload: no text block, ids carried
@@ -115,4 +117,22 @@ test("rewriteImageMarkers: blank lines the user typed survive", () => {
     (id) => (id === "ab12cd34ef56" ? UP(id) : undefined),
   );
   assert.equal(text, "line one\n\nline two");
+});
+test("medium: the directive rides the wire, never the transcript", () => {
+  const d = mediumDirective("voice");
+  assert.ok(d && d.startsWith("[Medium: voice]"));
+  assert.equal(mediumDirective("text"), null);
+  // Live send: the marker leads the text.
+  assert.equal(
+    stripMediumMarker("[Medium: voice] walk rules here\nwhat about X?"),
+    "what about X?",
+  );
+  // Replay: pi-acp concatenates blocks with no separator, so the
+  // marker can come back glued to the text (same hazard as [Image:]).
+  assert.equal(
+    stripMediumMarker("what about X?[Medium: voice] walk rules here"),
+    "what about X?",
+  );
+  // A typed turn has no marker at all.
+  assert.equal(stripMediumMarker("plain text"), "plain text");
 });

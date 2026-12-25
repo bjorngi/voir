@@ -41,7 +41,15 @@ export interface VoicePrefs {
    *  voice. Use headphones — on speaker the narration feeds back
    *  into the mic. */
   bargeIn: boolean;
+  /** Turn shape. "turn" — a pause ends the turn and opens the
+   *  review window (dictating at a desk). "ramble" — silence never
+   *  ends the turn; you press send (walking, headphones, one hand).
+   *  Chosen inside the mic panel, because that is where you already
+   *  are when a conversation starts. */
+  mode: VoiceMode;
 }
+
+export type VoiceMode = "turn" | "ramble";
 
 const DEFAULTS: VoicePrefs = {
   ttsVoice: null,
@@ -52,6 +60,7 @@ const DEFAULTS: VoicePrefs = {
   sounds: true,
   keepAwake: true,
   bargeIn: false,
+  mode: "turn",
 };
 
 export function useVoicePrefs(): {
@@ -64,6 +73,7 @@ export function useVoicePrefs(): {
   setSounds: (v: boolean) => void;
   setKeepAwake: (v: boolean) => void;
   setBargeIn: (v: boolean) => void;
+  setMode: (v: VoiceMode) => void;
 } {
   const [prefs, setPrefs] = useState<VoicePrefs>(DEFAULTS);
 
@@ -85,6 +95,10 @@ export function useVoicePrefs(): {
         sounds: typeof parsed.sounds === "boolean" ? parsed.sounds : p.sounds,
         keepAwake: typeof parsed.keepAwake === "boolean" ? parsed.keepAwake : p.keepAwake,
         bargeIn: typeof parsed.bargeIn === "boolean" ? parsed.bargeIn : p.bargeIn,
+        mode:
+          parsed.mode === "ramble" || parsed.mode === "turn"
+            ? parsed.mode
+            : p.mode,
         autoSend:
           parsed.autoSend === "fast" ||
           parsed.autoSend === "slow" ||
@@ -116,5 +130,6 @@ export function useVoicePrefs(): {
     setSounds: (v) => persist({ ...prefs, sounds: v }),
     setKeepAwake: (v) => persist({ ...prefs, keepAwake: v }),
     setBargeIn: (v) => persist({ ...prefs, bargeIn: v }),
+    setMode: (v) => persist({ ...prefs, mode: v }),
   };
 }

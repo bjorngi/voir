@@ -9,6 +9,7 @@ import { withSpan } from "./otel.server";
 import { sessionStatusStore } from "./session-status.server";
 import {
   rewriteImageMarkers,
+  stripMediumMarker,
 } from "./composer-payload";
 import { resolveUploads } from "./uploads.server";
 import { scheduleSearchIndex } from "./search.server";
@@ -2271,7 +2272,12 @@ function projectImageTurn(text: string): {
   text: string;
   images: ImageRef[];
 } {
-  return rewriteImageMarkers(text, (id) => resolveUploads([id])[0]);
+  // The medium directive (composer-payload.ts) rides the wire text so
+  // the agent reads it; stripping it here means neither the live
+  // message nor a replayed one ever shows it to a human. Both call
+  // sites (sendMessage and the session/load replay) go through this
+  // function, so there is one place to keep correct.
+  return rewriteImageMarkers(stripMediumMarker(text), (id) => resolveUploads([id])[0]);
 }
 
 function latestPlan(session: SessionState): string[] {

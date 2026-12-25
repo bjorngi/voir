@@ -42,6 +42,52 @@ export interface ComposerPayload {
   text: string;
   resources: Array<{ path: string; name: string; mimeType?: string }>;
   images: ImageRef[];
+  /** How the turn arrives: spoken (dictated / walk mode) or typed.
+   *  See the medium directive below. */
+  medium?: Medium;
+}
+
+/**
+ * Turn medium: how the user delivered this turn, which decides how the
+ * agent should reply.
+ *
+ *   "text"  — typing, looking at a screen: markdown, tables, diffs.
+ *   "voice" — walking, hearing the reply through earbuds: prose only,
+ *             structure in a ```voir-detail block that is rendered but
+ *             never narrated.
+ *
+ * The directive rides the prompt as a wire marker (exactly like
+ * `[Image: <id>]`: ACP replay returns text only, so it stays
+ * replay-safe) and is stripped from the display text by
+ * stripMediumMarker — the human never sees it, the agent always does.
+ */
+export type Medium = "voice" | "text";
+
+export const MEDIUM_MARKER_RE = /\[Medium: (voice|text)\][^\n]*\n?/gi;
+
+/** The spoken-register contract. Long on purpose: it is the whole
+ *  difference between a reply you can listen to and a wall of
+ *  markdown read aloud. */
+const VOICE_DIRECTIVE =
+  "[Medium: voice] The user is walking and will HEAR this reply, not read it. " +
+  "Register: one idea per sentence, under ~40 words per utterance, no tables, no code, no file paths, no diffs. " +
+  "Put anything that needs eyes in a ```voir-detail block, and say one line pointing at it. " +
+  "If the request was long or ambiguous, restate the task in one sentence before you start. " +
+  "While working, emit one short line when you change direction or hit a blocker — not one per tool call. " +
+  "Finish with a receipt, not a verdict: what changed and how you know, then anything still untrue or untested. " +
+  "If the work's correctness lives in something they cannot hear, say so and leave it in the chat.";
+
+/** The wire block for a medium, or null for the ordinary (typed) case,
+ *  which needs no directive at all. */
+export function mediumDirective(medium: Medium): string | null {
+  return medium === "voice" ? VOICE_DIRECTIVE : null;
+}
+
+/** Drop the medium marker (and its directive tail) from display text.
+ *  Runs on the live send and on replay, so a replayed transcript is
+ *  identical to what was shown live. */
+export function stripMediumMarker(text: string): string {
+  return text.replace(MEDIUM_MARKER_RE, "").replace(/^\n+|\n+$/g, "");
 }
 
 /**
@@ -55,8 +101,10 @@ export interface ComposerPayload {
  */
 export function parseComposerPayload(
   raw: FormDataEntryValue | null,
-): { blocks: ContentBlock[]; imageIds: string[] } | null {
-  if (typeof raw !== "string" || !raw) return { blocks: [], imageIds: [] };
+): { blocks: ContentBlock[]; imageIds: string[]; medium: Medium } | null {
+  if (typeof raw !== "string" || !raw) {
+    return { blocks: [], imageIds: [], medium: "text" };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -70,6 +118,11 @@ export function parseComposerPayload(
       : "";
   const blocks: ContentBlock[] = [];
   if (text) blocks.push({ type: "text", text });
+
+  // How this turn arrived — the caller turns it into a wire directive
+  // (mediumDirective) once it knows the turn is actually sendable.
+  const medium: Medium =
+    (parsed as { medium?: unknown }).medium === "voice" ? "voice" : "text";
 
   const rawResources = (parsed as { resources?: unknown }).resources;
   if (Array.isArray(rawResources)) {
@@ -102,7 +155,7 @@ export function parseComposerPayload(
       if (!imageIds.includes(id)) imageIds.push(id);
     }
   }
-  return { blocks, imageIds };
+  return { blocks, imageIds, medium };
 }
 
 const ID_RE = new RegExp(`^${ID}$`, "i");

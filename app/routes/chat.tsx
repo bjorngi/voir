@@ -15,6 +15,7 @@ import { parseRoute } from "~/lib/route-parse";
 import {
   parseComposerPayload,
   imageWireBlocks,
+  mediumDirective,
 } from "~/lib/composer-payload";
 import { readUploadBytes, getUpload } from "~/lib/uploads.server";
 import { getShare, type ShareManifest } from "~/lib/share.server";
@@ -374,10 +375,15 @@ export async function action({ params, request }: Route.ActionArgs) {
     // composer-payload.ts for the marker convention).
     const parsed = parseComposerPayload(form.get("payload"));
     if (!parsed) return { error: "Invalid payload" };
-    const { blocks, imageIds } = parsed;
+    const { blocks, imageIds, medium } = parsed;
     if (blocks.length === 0 && imageIds.length === 0) {
       return { error: "Empty" };
     }
+    // A spoken turn carries its register on the wire: the agent reads
+    // the directive, the transcript never shows it (stripMediumMarker
+    // in sessions.server projects it away on live send and replay).
+    const directive = mediumDirective(medium);
+    if (directive) blocks.unshift({ type: "text", text: directive });
     if (imageIds.length > 0) {
       // Agent-agnostic gating: only agents that advertised
       // promptCapabilities.image may receive image blocks.

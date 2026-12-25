@@ -139,6 +139,11 @@ export function useVoiceMode(opts: {
    *  voice. Use headphones — on speaker the narration feeds back
    *  into the mic. */
   bargeIn?: boolean;
+  /** Ramble mode (walk-n-talk): silence does not end the turn. The
+   *  draft keeps accumulating across pauses until the host calls
+   *  sendNow() — in walk mode that is the earbud button. VAD is a
+   *  worse end-of-turn detector than a finger. */
+  ramble?: boolean;
 }): VoiceHandle {
   const optsRef = useRef(opts);
   optsRef.current = opts;
@@ -323,6 +328,10 @@ export function useVoiceMode(opts: {
           break;
         }
         case "utterance_end":
+          // Ramble mode: a pause is not the end of the turn. The
+          // button decides that, so leave the accumulated draft
+          // alone (no review countdown, no auto-send).
+          if (optsRef.current.ramble) break;
           // Only count the pause when nothing is still streaming
           // (a final arriving mid-review already restarted the
           // flow) — the review countdown must not fire under a

@@ -83,6 +83,46 @@ function silentWavUrl(): string {
   return silentUrl;
 }
 
+/** The media session is also the *input* device for earbud presses:
+ *  Android routes a media button to whichever app most recently
+ *  played audio. While walk mode is held open nothing is playing, so
+ *  without this the play/pause press goes to whatever played last
+ *  (usually music) and never reaches us. A one-second, ~-54 dBFS 40 Hz
+ *  loop keeps voir as the audio-playing app. Not silence: Chrome
+ *  suppresses the media notification for a silent track, and a silent
+ *  track isn't "audio playback" for the routing either. Inaudible
+ *  through earbuds at any sane volume. */
+const MEDIA_WALK = "Walk — press to send";
+let quietUrl: string | null = null;
+function quietLoopUrl(): string {
+  if (quietUrl) return quietUrl;
+  const rate = 8000;
+  const samples = rate; // 1 s, looped
+  const buf = new ArrayBuffer(44 + samples * 2);
+  const v = new DataView(buf);
+  const str = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) v.setUint8(offset + i, s.charCodeAt(i));
+  };
+  str(0, "RIFF");
+  v.setUint32(4, 36 + samples * 2, true);
+  str(8, "WAVEfmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  str(36, "data");
+  v.setUint32(40, samples * 2, true);
+  for (let i = 0; i < samples; i++) {
+    const a = Math.sin((2 * Math.PI * 40 * i) / rate) * 0.0015 * 32767;
+    v.setInt16(44 + i * 2, a, true);
+  }
+  quietUrl = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+  return quietUrl;
+}
+
 export interface Tts {
   /** Any engine available (neural or browser). */
   supported: boolean;
@@ -105,9 +145,41 @@ export interface Tts {
   /** Unlock the playback element — must be called from a user
    *  gesture on mobile (programmatic play() is blocked until then). */
   preparePlayback: () => void;
+  /** Narration is held mid-utterance (an earbud press, a barge-in,
+   *  audio focus loss). The queue and the element's position are
+   *  kept, so resume() continues from the same word. */
+  paused: boolean;
+  /** Hold the current utterance where it is; stop synthesizing ahead. */
+  pause: () => void;
+  /** Continue from where pause() stopped. */
+  resume: () => void;
+  /** Where the voice actually is right now — the sentence being
+   *  spoken and how far into it. Null when nothing is loaded. This is
+   *  what "how much did I hear" is built from. */
+  position: () => { text: string; elapsedMs: number; durationMs: number } | null;
+  /** Claim the media transport (earbuds, lock screen). The host that
+   *  owns the turn loop registers here; null restores the default
+   *  narration transport. */
+  setCommandHandler: (fn: ((cmd: MediaCommand) => boolean) | null) => void;
+  /** Hold an inaudible loop open so the media session stays the
+   *  audio-playing app — and therefore receives earbud presses — while
+   *  nothing is being said. On for walk mode, off when it ends. */
+  setHoldOpen: (on: boolean) => void;
+  /** Whether that loop is actually playing (i.e. earbud presses will
+   *  reach us). False means the browser blocked play() and the next
+   *  gesture has to restart it. */
+  holdingOpen: boolean;
 }
 
-export function useSpeechSynthesis(): Tts {
+/** Media-session commands (earbuds, lock screen, headset buttons).
+ *  Returns true when the command was claimed; false falls through to
+ *  narration's own transport behaviour. */
+export type MediaCommand = "play" | "pause" | "next" | "previous";
+
+export interface TtsOptions {
+  onCommand?: (cmd: MediaCommand) => boolean;
+}
+export function useSpeechSynthesis(opts?: TtsOptions): Tts {
   const [enabled, setEnabledState] = useState(false);
   const [browserTts, setBrowserTts] = useState(false);
   const [neuralTts, setNeuralTts] = useState(false);
@@ -166,7 +238,7 @@ export function useSpeechSynthesis(): Tts {
   const wsRef = useRef<WebSocket | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const textQueueRef = useRef<Array<{ text: string; voice?: string; speed?: number }>>([]);
-  const playQueueRef = useRef<string[]>([]);
+  const playQueueRef = useRef<Array<{ url: string; text: string }>>([]);
   const chunksRef = useRef<BlobPart[]>([]);
   const inFlightRef = useRef(false);
   const playingRef = useRef(false);
@@ -187,6 +259,30 @@ export function useSpeechSynthesis(): Tts {
   const playNextRef = useRef<() => void>(() => {});
   const pumpRef = useRef<() => void>(() => {});
 
+  // Media commands route through a ref so a handler whose identity
+  // changes every render never re-registers the media session.
+  const commandRef = useRef<TtsOptions["onCommand"]>(undefined);
+  commandRef.current = opts?.onCommand;
+
+  // Pause: the element keeps its src and currentTime, so resuming is
+  // play() — no re-synthesis, no restart from the top of a sentence.
+  const pausedRef = useRef(false);
+  const [paused, setPaused] = useState(false);
+  // The utterance currently loaded in the element, with its text:
+  // the text is what lets resume() re-synthesize the same sentence
+  // when the URL is gone (app killed, focus reset, tab evicted).
+  const currentRef = useRef<{ url: string; text: string } | null>(null);
+  // Hold-open: the quiet loop element + whether it should be running.
+  const holdRef = useRef<HTMLAudioElement | null>(null);
+  const holdOpenRef = useRef(false);
+  // Mirrored as state so the panel can show whether the earbud path is
+  // actually live — "pressed it and nothing happened" was previously
+  // indistinguishable from "wrong app got the key".
+  const [holdingOpen, setHoldingOpen] = useState(false);
+  // Text of the sentence being synthesized; paired with its blob in
+  // finishSentence so the queue carries both.
+  const inFlightTextRef = useRef("");
+
   const releaseUrl = (url: string) => {
     try {
       URL.revokeObjectURL(url);
@@ -198,20 +294,25 @@ export function useSpeechSynthesis(): Tts {
    *  sit on the lock screen. */
   const setLockScreen = useCallback((on: boolean) => {
     if (!("mediaSession" in navigator)) return;
+    // Dropping narration's identity must not drop the walk identity:
+    // while held open, the session belongs to the turn loop.
+    const title = on ? MEDIA_TITLE : holdOpenRef.current ? MEDIA_WALK : null;
     try {
-      navigator.mediaSession.metadata = on
-        ? new MediaMetadata({ title: MEDIA_TITLE, artist: MEDIA_ARTIST, album: MEDIA_TITLE })
+      navigator.mediaSession.metadata = title
+        ? new MediaMetadata({ title, artist: MEDIA_ARTIST, album: "voir" })
         : null;
-      navigator.mediaSession.playbackState = on ? "playing" : "none";
+      navigator.mediaSession.playbackState = title ? "playing" : "none";
     } catch {}
   }, []);
 
   /** Play the next synthesized sentence, if the element is free. */
   playNextRef.current = () => {
     const el = audioRef.current;
-    if (!el || playingRef.current) return;
-    const url = playQueueRef.current.shift();
-    if (url === undefined) {
+    // Paused means paused: don't advance to the next sentence behind
+    // the user's back (the element fires `ended` on its own too).
+    if (!el || playingRef.current || pausedRef.current) return;
+    const item = playQueueRef.current.shift();
+    if (item === undefined) {
       // Drained. Only clear the media session when nothing is left
       // to synthesize either (the pump refills this queue).
       if (!inFlightRef.current && textQueueRef.current.length === 0) {
@@ -220,15 +321,16 @@ export function useSpeechSynthesis(): Tts {
       return;
     }
     playingRef.current = true;
+    currentRef.current = item;
     setLockScreen(true);
-    el.src = url;
+    el.src = item.url;
     const started = el.play();
     if (started && typeof started.catch === "function") {
       started.catch(() => {
         // Blocked (no gesture yet) or an undecodable blob: drop it
         // and keep the chain moving rather than going silent.
         playingRef.current = false;
-        releaseUrl(url);
+        releaseUrl(item.url);
         playNextRef.current();
       });
     }
@@ -262,17 +364,31 @@ export function useSpeechSynthesis(): Tts {
     if ("mediaSession" in navigator) {
       try {
         // Transport controls in the notification / on the lock
-        // screen. next/prev are deliberately left unclaimed: the
-        // walking surface assigns those to session slots.
-        navigator.mediaSession.setActionHandler("play", () => {
-          void el.play().catch(() => {});
-        });
-        navigator.mediaSession.setActionHandler("pause", () => el.pause());
+        // screen / on the earbuds. Each command is offered to the
+        // host first (the walking surface maps next/previous to
+        // "skip this reply" / "replay that") and falls through to
+        // narration's own transport when unclaimed — so the same
+        // three buttons work whether or not a walk is running.
+        const claim = (cmd: MediaCommand, fallback: () => void) => () => {
+          const fn = commandRef.current;
+          if (fn && fn(cmd)) return;
+          fallback();
+        };
+        navigator.mediaSession.setActionHandler(
+          "play",
+          claim("play", () => {
+            void el.play().catch(() => {});
+          }),
+        );
+        navigator.mediaSession.setActionHandler("pause", claim("pause", () => el.pause()));
+        navigator.mediaSession.setActionHandler("nexttrack", claim("next", () => {}));
+        navigator.mediaSession.setActionHandler("previoustrack", claim("previous", () => {}));
         navigator.mediaSession.setActionHandler("stop", () => {
           el.pause();
-          playQueueRef.current.forEach(releaseUrl);
+          playQueueRef.current.forEach((i) => releaseUrl(i.url));
           playQueueRef.current = [];
           textQueueRef.current = [];
+          currentRef.current = null;
           setLockScreen(false);
         });
       } catch {}
@@ -283,11 +399,14 @@ export function useSpeechSynthesis(): Tts {
 
   const cancel = useCallback(() => {
     textQueueRef.current = [];
-    playQueueRef.current.forEach(releaseUrl);
+    playQueueRef.current.forEach((i) => releaseUrl(i.url));
     playQueueRef.current = [];
     chunksRef.current = [];
     inFlightRef.current = false;
     playingRef.current = false;
+    currentRef.current = null;
+    pausedRef.current = false;
+    setPaused(false);
     const el = audioRef.current;
     if (el) {
       const src = el.getAttribute("src");
@@ -332,7 +451,7 @@ export function useSpeechSynthesis(): Tts {
       // A handful of bytes is a truncated frame or an empty
       // synthesis — playing it would be a click, not a word.
       if (blob.size > 512) {
-        playQueueRef.current.push(URL.createObjectURL(blob));
+        playQueueRef.current.push({ url: URL.createObjectURL(blob), text: inFlightTextRef.current });
         playNextRef.current();
       }
     }
@@ -408,6 +527,7 @@ export function useSpeechSynthesis(): Tts {
     const next = textQueueRef.current.shift();
     if (next === undefined) return;
     inFlightRef.current = true;
+    inFlightTextRef.current = next.text;
     chunksRef.current = [];
     const ws = ensureSocket();
     if (!ws) {
@@ -513,9 +633,120 @@ export function useSpeechSynthesis(): Tts {
     return false;
   }, []);
 
-  // Leaving the chat must not leave a reply talking over the
-  // folder list.
-  useEffect(() => cancel, [cancel]);
+  /** Hold narration where it is. The element keeps its source and its
+   *  position, so resume continues mid-word; synthesis stops so we
+   *  don't buy audio nobody is listening to. */
+  const pause = useCallback(() => {
+    pausedRef.current = true;
+    setPaused(true);
+    const el = audioRef.current;
+    if (el && !el.paused) {
+      try {
+        el.pause();
+      } catch {}
+    }
+    if ("mediaSession" in navigator) {
+      try {
+        navigator.mediaSession.playbackState = "paused";
+      } catch {}
+    }
+  }, []);
+
+  /** Continue. Fast path: the element still has the sentence loaded,
+   *  so play() continues from the exact word. If the source is gone
+   *  (app killed, audio focus reset, tab evicted) re-synthesize that
+   *  sentence from its start — a repeated clause reads as intentional,
+   *  whereas starting mid-clause reads as a glitch. */
+  const resume = useCallback(() => {
+    pausedRef.current = false;
+    setPaused(false);
+    const el = audioRef.current;
+    if (!el) return;
+    setLockScreen(true);
+    if (el.getAttribute("src") && el.currentTime > 0) {
+      void el.play().catch(() => {});
+      return;
+    }
+    const current = currentRef.current;
+    if (current) {
+      currentRef.current = null;
+      textQueueRef.current.unshift({ text: current.text });
+      pumpRef.current();
+      return;
+    }
+    playNextRef.current();
+  }, [setLockScreen]);
+
+  const position = useCallback(() => {
+    const el = audioRef.current;
+    const current = currentRef.current;
+    if (!el || !current) return null;
+    return {
+      text: current.text,
+      elapsedMs: el.currentTime * 1000,
+      durationMs: Number.isFinite(el.duration) ? el.duration * 1000 : 0,
+    };
+  }, []);
+
+  /** Keep the media session alive — and therefore keep owning the
+   *  earbud buttons — while walk mode is on. First call has to come
+   *  from a gesture (the Voice tap); a blocked play() is not fatal,
+   *  it just means the next tap will do it. */
+  const setHoldOpen = useCallback(
+    (on: boolean) => {
+      holdOpenRef.current = on;
+      if (on) {
+        let el = holdRef.current;
+        if (!el) {
+          el = new Audio(quietLoopUrl());
+          el.loop = true;
+          el.preload = "auto";
+          el.setAttribute("playsinline", "");
+          holdRef.current = el;
+        }
+        try {
+          const started = el.play();
+          if (started && typeof started.then === "function") {
+            started
+              .then(() => setHoldingOpen(true))
+              .catch(() => setHoldingOpen(false));
+          } else {
+            setHoldingOpen(true);
+          }
+        } catch {
+          setHoldingOpen(false);
+        }
+        if (!playingRef.current) setLockScreen(false); // → walk identity
+        return;
+      }
+      const el = holdRef.current;
+      if (el) {
+        try {
+          el.pause();
+        } catch {}
+      }
+      setHoldingOpen(false);
+      if (!playingRef.current) setLockScreen(false); // → cleared
+    },
+    [setLockScreen],
+  );
+
+  const setCommandHandler = useCallback(
+    (fn: ((cmd: MediaCommand) => boolean) | null) => {
+      commandRef.current = fn ?? undefined;
+    },
+    [],
+  );
+
+  // Leaving the chat must not leave a reply talking over the folder
+  // list — nor an inaudible loop running forever.
+  useEffect(
+    () => () => {
+      cancel();
+      setHoldOpen(false);
+    },
+    [cancel, setHoldOpen],
+  );
 
   return {
     supported: neuralTts || browserTts,
@@ -528,5 +759,12 @@ export function useSpeechSynthesis(): Tts {
     cancel,
     speaking,
     preparePlayback,
+    paused,
+    pause,
+    resume,
+    position,
+    setCommandHandler,
+    setHoldOpen,
+    holdingOpen,
   };
 }

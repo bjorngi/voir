@@ -9,6 +9,11 @@
  *   noise; an unterminated fence mid-stream is code in progress —
  *   held until it closes or the message ends, so it is never
  *   spoken);
+ * - markdown tables are skipped the same way. Narrated, a table
+ *   becomes its column labels as a bare word list ("option lock
+ *   screen effort"), which is worse than saying nothing;
+ * - file paths and filenames are dropped — otherwise they get
+ *   spelled out literally;
  * - prose sentences are stripped of formatting before speaking:
  *   headings, bullets, bold/italic markers, inline-code backticks,
  *   link URLs (the label is kept), bare URLs, blockquote markers,
@@ -53,6 +58,18 @@ export function stripMarkdown(s: string): string {
       .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
       // bare URLs: never worth hearing
       .replace(/https?:\/\/\S+/g, "")
+      // Paths and filenames: reading "app slash lib slash use dash
+      // tts dot ts" aloud is noise. The spoken register forbids these
+      // anyway (the medium directive says so) — this is the fail-safe
+      // for when an agent forgets. The lookahead keeps ordinary prose
+      // ("and/or", "he/she") intact: a token only counts as code when
+      // it carries a source-file extension.
+      .replace(
+        /\b(?=[\w@./-]*\.(?:tsx?|jsx?|mjs|cjs|json|md|py|go|rs|java|kt|css|html|ya?ml|toml|sql|rb|php))[\w@./-]+/g,
+        "",
+      )
+      // …or is unmistakably a path (two or more separators).
+      .replace(/\b[\w@-]+(?:\/[\w@-]+){2,}\b/g, "")
       // strikethrough
       .replace(/~~([^~]+)~~/g, "$1")
       // bold
@@ -80,6 +97,9 @@ export function stripMarkdown(s: string): string {
       .replace(/^[ \t|:-]*\|[ \t|:-]*$/gm, "")
       // remaining table pipes → pause-ish spacing
       .replace(/\|/g, " ")
+      // Tidying after the drops above: a sentence that lost a path
+      // must not end up as "Changed and ."
+      .replace(/\s+([.,;:!?])/g, "$1")
       // flow: collapse all whitespace
       .replace(/\s+/g, " ")
       .trim()
@@ -87,6 +107,11 @@ export function stripMarkdown(s: string): string {
 }
 
 const FENCE_LINE = /(?:^|\n)[ \t]*```/;
+
+/** The first line of a markdown table (a line that starts with a pipe).
+ *  Tables are skipped like code fences: narrating one produces
+ *  "option lock screen effort", which is worse than silence. */
+const TABLE_LINE = /(?:^|\n)[ \t]*\|/;
 
 /**
  * Extract the next speakable chunk from `raw` starting at the
@@ -115,11 +140,24 @@ export function nextNarrationChunk(
     // match — otherwise the line starts AT the match.
     const rest = raw.slice(i);
     const fence = FENCE_LINE.exec(rest);
-    const proseEnd = !fence
-      ? raw.length
+    // Same index adjustment as fences: a match that consumed the
+    // leading "\n" starts one character later than its line does.
+    const fenceAt = !fence
+      ? -1
       : fence.index === 0 && rest[0] !== "\n"
         ? i
         : i + fence.index + 1;
+    const table = TABLE_LINE.exec(rest);
+    const tableAt = !table
+      ? -1
+      : table.index === 0 && rest[0] !== "\n"
+        ? i
+        : i + table.index + 1;
+    const blocked = fenceAt !== -1 || tableAt !== -1;
+    const proseEnd = Math.min(
+      fenceAt === -1 ? raw.length : fenceAt,
+      tableAt === -1 ? raw.length : tableAt,
+    );
     const prose = raw.slice(i, proseEnd);
 
     if (prose.trim().length > 0) {
@@ -127,17 +165,37 @@ export function nextNarrationChunk(
       if (cut > 0) {
         return { text: stripMarkdown(prose.slice(0, cut)), spoken: i + cut };
       }
-      if (opts.final || fence) {
+      if (opts.final || blocked) {
         // No sentence-final punctuation, but this prose section is
-        // complete — the message ended, or a code fence closes it.
+        // complete — the message ended, or a block closes it.
         return { text: stripMarkdown(prose), spoken: proseEnd };
       }
       return null; // prose still streaming
     }
 
-    // Only whitespace before the next fence (or EOF).
-    if (!fence) {
+    // Only whitespace before the next block (or EOF).
+    if (!blocked) {
       return opts.final ? { text: "", spoken: raw.length } : null;
+    }
+
+    // A table comes first: skip the run of lines that start with a
+    // pipe. There is no closing delimiter, so the block ends at the
+    // first line that isn't a table row — or at EOF, which while
+    // streaming just means the next row hasn't arrived (hold, like an
+    // unterminated fence).
+    if (tableAt !== -1 && (fenceAt === -1 || tableAt < fenceAt)) {
+      let j = proseEnd;
+      for (;;) {
+        const nl = raw.indexOf("\n", j);
+        const lineEnd = nl === -1 ? raw.length : nl;
+        if (!/^[ \t]*\|/.test(raw.slice(j, lineEnd))) break;
+        if (nl === -1) {
+          return opts.final ? { text: "", spoken: raw.length } : null;
+        }
+        j = nl + 1;
+      }
+      i = j;
+      continue;
     }
 
     // Skip the fenced block: find its closing fence line.

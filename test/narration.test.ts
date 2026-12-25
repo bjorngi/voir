@@ -170,3 +170,38 @@ test("narration: every result advances — no infinite loops", () => {
   }
   assert.ok(spoken >= raw.length);
 });
+test("narrationChunks: tables are skipped, prose around them still speaks", () => {
+  const raw =
+    "The comparison.\n\n| option | lock screen |\n| --- | --- |\n| Web Audio | no |\n\nSo use the element.";
+  assert.deepEqual(narrationChunks(raw, { final: true }), [
+    "The comparison.",
+    "So use the element.",
+  ]);
+});
+
+test("narration: a table still streaming is held, not narrated", () => {
+  const raw = "Here you go.\n\n| option | cost |\n| --- | --- |";
+  const first = nextNarrationChunk(raw, 0, { final: false });
+  assert.equal(first?.text, "Here you go.");
+  const held = nextNarrationChunk(raw, first!.spoken, { final: false });
+  assert.equal(held, null, "an unterminated table must not be spoken");
+  const settled = nextNarrationChunk(raw, first!.spoken, { final: true });
+  assert.equal(settled?.text, "");
+});
+
+test("narration: paths and filenames are not spelled out", () => {
+  assert.equal(
+    stripMarkdown("Changed `app/lib/use-tts.ts` and `app/lib/tts-server.ts`."),
+    "Changed and.",
+  );
+  assert.equal(stripMarkdown("Edit src/a/b/c.py now."), "Edit now.");
+  // Ordinary prose with a slash is left alone.
+  assert.equal(stripMarkdown("either he/she or and/or"), "either he/she or and/or");
+});
+
+test("narration: a table-only message says nothing at all", () => {
+  assert.deepEqual(
+    narrationChunks("| a | b |\n| --- | --- |\n| 1 | 2 |", { final: true }),
+    [],
+  );
+});

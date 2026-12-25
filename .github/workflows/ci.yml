@@ -39,9 +39,11 @@ jobs:
     # Majors merge too (owner decision: hands-off, fix-forward); hold one back
     # with `@dependabot ignore this major version` on the PR.
     #
-    # HOSTED on purpose, unlike the private estate apps: this repo is public, so
-    # hosted minutes are free and unmetered, and no self-hosted runner is
-    # registered here (a job asking for one would queue forever).
+    # HOSTED on purpose: this repo is public, and the estate rule is that
+    # self-hosted runners never serve a public repo (infra/CI.md, "Security
+    # model") — a runner executes workflow code from contributors. Hosted
+    # minutes are free for public repos, so there is no cost either. No agent is
+    # registered for this repo; asking for `ci-home` would queue forever.
     #
     # github-script rather than the `gh` CLI: the home runners used by the other
     # apps do not have `gh` installed, and this job is otherwise a copy of

@@ -17,6 +17,11 @@
 //   --ui   <url>      UI / orchestrator base URL (required)
 //   --port <n>        explicit port (default: pick a free one)
 //   --no-register     start the bridge only, don't talk to the UI
+//   --conductor       register with role: conductor (docs/conductor.md —
+//                     the agent gets the orchestration write tools and
+//                     becomes /c's chat; use a powerful model)
+//   --digest          register with role: digest (the cheap-model
+//                     digest agent for the session-summary lane)
 //   --sse-lifetime <ms>  test aid: forcibly end each SSE stream
 //                       after <ms>, simulating proxy timeouts /
 //                       network drops so the UI's reconnect+resync
@@ -75,6 +80,7 @@ function parseArgs(argv) {
     url: process.env.URL ?? null,
     register: true,
     sseLifetime: process.env.SSE_LIFETIME ? Number(process.env.SSE_LIFETIME) : null,
+    role: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -86,6 +92,8 @@ function parseArgs(argv) {
     else if (a === "--url") opts.url = argv[++i];
     else if (a === "--no-register") opts.register = false;
     else if (a === "--sse-lifetime") opts.sseLifetime = Number(argv[++i]);
+    else if (a === "--conductor") opts.role = "conductor";
+    else if (a === "--digest") opts.role = "digest";
     else if (a === "-h" || a === "--help") {
       printHelp();
       exitAfterFlush(0);
@@ -134,6 +142,10 @@ Options:
                                         agent under a different name
                                         (e.g. a compose service name)]
   --no-register     don't talk to the UI (bridge only)
+  --conductor       register as the conductor agent (role flag —
+                    gets the orchestration write tools and /c)
+  --digest          register as the digest agent (session-summary
+                    lane, cheap model)
   --sse-lifetime <ms>  test aid: end each SSE stream after <ms>
   -h, --help
 
@@ -184,10 +196,23 @@ async function main() {
     label: opts.name,
     // VOIR_UI_URL + VOIR_INFO_TOKEN let env-gated agent
     // extensions find the host (extensions/voir-info registers
-    // voir's MCP server from these; docs/folder-info.md). The
-    // token rides process.env inheritance; the URL the
-    // launcher owns.
-    env: opts.ui ? { VOIR_UI_URL: opts.ui } : {},
+    // voir's MCP servers from these; docs/folder-info.md). A
+    // role-flagged agent additionally gets VOIR_ORCHESTRATOR=1 /
+    // VOIR_DIGEST=1 (extensions/voir-info registers the
+    // orchestration MCP server — docs/conductor.md) and its
+    // name, which disambiguates the MCP bind on multi-agent
+    // paths. The token rides process.env inheritance
+    // (loadRepoEnv whitelists it); the URL the launcher owns.
+    env: {
+      ...(opts.ui ? { VOIR_UI_URL: opts.ui } : {}),
+      ...(opts.role
+        ? {
+            ...(opts.role === "conductor" ? { VOIR_ORCHESTRATOR: "1" } : {}),
+            ...(opts.role === "digest" ? { VOIR_DIGEST: "1" } : {}),
+            VOIR_AGENT_NAME: opts.name,
+          }
+        : {}),
+    },
     onChildExit: (code, signal) => {
       if (shuttingDown) return;
       console.error(
@@ -197,7 +222,7 @@ async function main() {
     },
   });
 
-  console.log(`${opts.agent} bridge for ${folder} on ${agent.agentUrl}`);
+  console.log(`${opts.agent} bridge for ${folder} on ${agent.agentUrl}${opts.role ? ` (role: ${opts.role})` : ""}`);
 
   if (opts.register) {
     registrar = createRegistrar({
@@ -205,6 +230,7 @@ async function main() {
       folder,
       agentUrl: agent.agentUrl,
       agentName: opts.name,
+      describe: opts.role ? () => ({ role: opts.role }) : null,
     });
     await registrar.register();
     registrar.keepRegistered();

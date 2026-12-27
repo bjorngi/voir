@@ -225,6 +225,29 @@ export function ChatView({
   // truth for ids, deep links and the answered-question pass.
   const rendered = useMemo(() => mergeThoughts(messages), [messages]);
 
+  // Turn attribution (docs/conductor.md): map every message that
+  // HEADS an answer group (its replyTo differs from the previous
+  // message's) to the input it answers — the thin "↳ re: …" line.
+  // Only agent messages anchor; inputs not in the transcript
+  // (compacted away) get no dead anchor. One pass, memoized.
+  const anchors = useMemo(() => {
+    const inputs = new Map<string, string>();
+    for (const m of messages) {
+      if (m.role === "user" && m.kind === "text") inputs.set(m.id, m.text ?? "");
+    }
+    const out = new Map<string, { inputId: string; text: string }>();
+    let prev: string | undefined;
+    for (const m of rendered) {
+      const replyTo =
+        m.role === "agent" && "replyTo" in m ? (m as { replyTo?: string }).replyTo : undefined;
+      if (replyTo && replyTo !== prev && inputs.has(replyTo)) {
+        out.set(m.id, { inputId: replyTo, text: inputs.get(replyTo)! });
+      }
+      prev = replyTo;
+    }
+    return out;
+  }, [messages, rendered]);
+
   // Live-update stream. The server replays the current transcript
   // as `snapshot` events, then `ready`, then live `message` events —
   // the snapshot wholesale-replaces our state, so reconnecting at
@@ -857,6 +880,7 @@ export function ChatView({
                 // session-status polls off this tree entirely.)
                 playing={playingId === m.id}
                 speakable={tts.supported}
+                anchor={anchors.get(m.id)}
               />
             ))}
           </div>

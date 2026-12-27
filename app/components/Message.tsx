@@ -49,6 +49,7 @@ export const MessageBubble = memo(function MessageBubble({
   onPlay,
   playing,
   speakable,
+  anchor,
 }: {
   msg: ChatMessage;
   /** True when a user message follows this one in the transcript —
@@ -73,6 +74,10 @@ export const MessageBubble = memo(function MessageBubble({
   /** Whether any TTS engine is available — hides ▶ when speaking
    *  is impossible (SSR renders it away too). */
   speakable?: boolean;
+  /** Turn attribution (docs/conductor.md): when this message is
+   *  the first of its answer group, the input it answers —
+   *  { inputId, text }. Tapping scrolls to the input. */
+  anchor?: { inputId: string; text: string };
 }) {
   if (msg.kind === "text")
     return (
@@ -82,9 +87,10 @@ export const MessageBubble = memo(function MessageBubble({
         onPlay={onPlay}
         playing={playing}
         speakable={!!speakable}
+        anchor={anchor}
       />
     );
-  if (msg.kind === "thought") return <Thought m={msg} />;
+  if (msg.kind === "thought") return <Thought m={msg} anchor={anchor} />;
   if (msg.kind === "tool") {
     // The ask_user extension (sentinel mode) completes the tool call
     // immediately and expects the host to render the questions from
@@ -103,9 +109,9 @@ export const MessageBubble = memo(function MessageBubble({
           />
         );
     }
-    return <Tool m={msg} actions={richActions({ onSendAnswer, onPrefill })} />;
+    return <Tool m={msg} actions={richActions({ onSendAnswer, onPrefill })} anchor={anchor} />;
   }
-  if (msg.kind === "plan") return <Plan m={msg} />;
+  if (msg.kind === "plan") return <Plan m={msg} anchor={anchor} />;
   return null;
 });
 
@@ -483,6 +489,38 @@ function PlayButton({
 }
 
 // -----------------------------------------------------------------------
+// Reply anchor — turn attribution (docs/conductor.md)
+// -----------------------------------------------------------------------
+
+/**
+ * The thin "↳ re: …" line at the head of an answer group: which
+ * input this turn answers. Tap scrolls to the input and flashes
+ * it (the search deep-link mechanism). Only rendered when the
+ * input is still in the transcript (compacted inputs get no
+ * dead anchor).
+ */
+function ReplyAnchor({ anchor }: { anchor: { inputId: string; text: string } }) {
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        const el = document.getElementById(msgDomId(anchor.inputId));
+        if (!el) return;
+        el.scrollIntoView({ block: "center" });
+        el.classList.add("msg-flash");
+        setTimeout(() => el.classList.remove("msg-flash"), 2200);
+      }}
+      data-testid="reply-anchor"
+      className="flex w-full items-baseline gap-1.5 px-4 pt-2 text-left font-mono text-[11px] text-neutral-500"
+      title="Jump to the message this answers"
+    >
+      <span aria-hidden>↳</span>
+      <span className="truncate">re: {oneLine(anchor.text).slice(0, 90)}</span>
+    </button>
+  );
+}
+
+// -----------------------------------------------------------------------
 // Text — flat, left-aligned, markdown
 // -----------------------------------------------------------------------
 
@@ -492,15 +530,18 @@ function Text({
   onPlay,
   playing,
   speakable,
+  anchor,
 }: {
   m: ChatMessage & { kind: "text" };
   actions: RenderActions;
   /** Retro playback (see MessageBubble). The button shows on
    *  settled messages with something to say — a pure code block
-   * would be a silent tap. */
+   *  would be a silent tap. */
   onPlay?: (m: ChatMessage, isPlaying: boolean) => void;
   playing?: boolean;
   speakable?: boolean;
+  /** Turn-attribution anchor (see MessageBubble). */
+  anchor?: { inputId: string; text: string };
 }) {
   const isUser = m.role === "user";
   const images = isUser && m.images?.length ? m.images : undefined;
@@ -513,6 +554,11 @@ function Text({
   const playable = !!onPlay && !!speakable && chunks.length > 0;
   return (
     <div id={msgDomId(m.id)} className={"relative px-4 py-3 " + (isUser ? "bg-neutral-900" : "")}>
+      {anchor && (
+        <div className="-mx-4 -mt-3 mb-1">
+          <ReplyAnchor anchor={anchor} />
+        </div>
+      )}
       <DebugButton msg={m} />
       {playable && (
         <PlayButton
@@ -558,10 +604,11 @@ function Text({
 // Thought — collapsible
 // -----------------------------------------------------------------------
 
-function Thought({ m }: { m: ChatMessage & { kind: "thought" } }) {
+function Thought({ m, anchor }: { m: ChatMessage & { kind: "thought" }; anchor?: { inputId: string; text: string } }) {
   const [open, setOpen] = useState(false);
   return (
     <div id={msgDomId(m.id)} className="relative px-4 py-2">
+      {anchor && <div className="-mx-4 -mt-2 mb-1"><ReplyAnchor anchor={anchor} /></div>}
       <DebugButton msg={m} />
       <button
         type="button"
@@ -817,12 +864,14 @@ function QuestionCard({
 function Tool({
   m,
   actions,
+  anchor,
 }: {
   m: ChatMessage & { kind: "tool" };
   /** Present (unused in v1) — tool buttons/cards arrive on the card
    *  module path, not the outline. Kept in the signature so the
    *  bubble passes one actions shape everywhere. */
   actions?: RenderActions;
+  anchor?: { inputId: string; text: string };
 }) {
   // Edits (and any tool with a diff) are the point of the
   // transcript — they should be visible inline, not behind a
@@ -846,6 +895,7 @@ function Tool({
   const images = toolImageBlocks(m.content);
   return (
     <div id={msgDomId(m.id)} className="relative px-4 py-2">
+      {anchor && <div className="-mx-4 -mt-2 mb-1"><ReplyAnchor anchor={anchor} /></div>}
       <DebugButton msg={m} />
       {hasNonDiff && (
         <button
@@ -979,9 +1029,10 @@ function Diff({ path, oldText, newText }: { path: string; oldText: string; newTe
 // Plan — checklist, all left-aligned
 // -----------------------------------------------------------------------
 
-function Plan({ m }: { m: ChatMessage & { kind: "plan" } }) {
+function Plan({ m, anchor }: { m: ChatMessage & { kind: "plan" }; anchor?: { inputId: string; text: string } }) {
   return (
     <div id={msgDomId(m.id)} className="relative px-4 py-2 pr-10 text-[13px] text-neutral-300">
+      {anchor && <div className="-mx-4 -mt-2 mb-1"><ReplyAnchor anchor={anchor} /></div>}
       <DebugButton msg={m} />
       <div className="mb-1 font-mono text-[11px] uppercase tracking-wide text-neutral-500">
         Plan

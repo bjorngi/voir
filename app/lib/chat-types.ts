@@ -51,11 +51,6 @@ export interface ImageRef {
   mimeType?: string;
 }
 
-/** A model advertised by the agent. The id is the stable handle
- * the client uses to select a model; name/description are UI
- * hints. Mirrors the ACP `ModelInfo` shape as exposed by
- * pi-acp.
- */
 /**
  * A model advertised by the agent. The id is the stable handle
  * the client uses to select a model; name/description are UI
@@ -99,7 +94,32 @@ export interface AvailableMode {
 }
 
 /**
- * A turn-scoped piece of state streamed from the server to the browser.
+ * Provenance of one input (a user turn), see docs/conductor.md.
+ *
+ *   human  typed/spoken by the user — the only origin that
+ *          carries a full dispatch budget
+ *   relay  seeded by voir when a dispatched worker settled;
+ *          carries the grant the conductor may spend on
+ *          follow-up dispatches this turn
+ *   seed   any other machine-seeded first turn (the inbox,
+ *          the digest pipeline, the conductor's dispatches).
+ *          `mute` suppresses the settle push (quiet lanes and
+ *          workers whose result is relayed to the conductor
+ *          instead of buzzed).
+ *
+ * Server-side bookkeeping (SessionState input queue), but
+ * isomorphic so the orchestration MCP layer can construct
+ * origins without importing Node-only modules.
+ */
+export type InputOrigin =
+  | { kind: "human" }
+  | { kind: "relay"; topic: string; grant: number }
+  | { kind: "seed"; from: string; topic?: string; mute?: boolean };
+
+/** A role-flagged agent (acp-spawn --conductor / --digest). */
+export type AgentRole = "conductor" | "digest";
+
+/** A turn-scoped piece of state streamed from the server to the browser.
  *
  *   text:    a chunk of an agent's reply (or thought) being assembled
  *   tool:    a tool call and its live status / content
@@ -117,6 +137,14 @@ export type ChatMessage =
       /** True for the currently-streaming text message of a turn. */
       streaming?: boolean;
       /**
+       * Answer pairing (docs/conductor.md — Turn attribution): id
+       * of the user message that started the turn this message
+       * answers. Stamped on live turns only — replayed transcripts
+       * rebuild from agent truth and carry no stamps. User messages
+       * never carry it.
+       */
+      replyTo?: string;
+      /**
        * Images attached to this user message, resolved from the
        * upload store by the `[Image: <id>]` markers in `text`.
        * Rendered as thumbnails by Message; live sends attach
@@ -132,6 +160,8 @@ export type ChatMessage =
       kind: "thought";
       text: string;
       streaming?: boolean;
+      /** Answer-pairing anchor (see kind:"text" replyTo). */
+      replyTo?: string;
       at: number;
     }
   | {
@@ -151,6 +181,8 @@ export type ChatMessage =
        * (`unknown`) on purpose — consumers validate the shape.
        */
       rawInput?: unknown;
+      /** Answer-pairing anchor (see kind:"text" replyTo). */
+      replyTo?: string;
       at: number;
     }
   | {
@@ -162,6 +194,8 @@ export type ChatMessage =
         priority?: "high" | "medium" | "low";
         status?: "pending" | "in_progress" | "completed";
       }>;
+      /** Answer-pairing anchor (see kind:"text" replyTo). */
+      replyTo?: string;
       at: number;
     }
   | {
@@ -169,6 +203,8 @@ export type ChatMessage =
       role: "system";
       kind: "info" | "error";
       text: string;
+      /** Answer-pairing anchor (see kind:"text" replyTo). */
+      replyTo?: string;
       at: number;
     }
   | {
@@ -226,6 +262,8 @@ export interface FolderSummary {
   presetOptions?: string[];
   /** Agent-leg liveness: `degraded` while heartbeats are failing. */
   status: "ok" | "degraded";
+  /** Role flag (conductor / digest agents — most folders carry none). */
+  role?: AgentRole;
   /** Epoch ms of the last successful heartbeat ping. */
   lastSeenAt: number;
   /**
@@ -397,4 +435,41 @@ export interface SlashCommand {
   description: string;
   /** Hint shown as a placeholder in the composer. */
   inputHint?: string;
+}
+
+// -----------------------------------------------------------------------
+// Conductor mode (docs/conductor.md)
+// -----------------------------------------------------------------------
+
+/**
+ * One row of the conductor's fleet board — a session the
+ * conductor dispatched to and still owns (waiting for its
+ * result, or watching its follow-up work). Served by
+ * GET /api/orchestration; live state derived voir-side.
+ */
+export interface FleetRow {
+  sessionId: string;
+  /** Absolute worktree path of the worker session. */
+  folder: string;
+  title?: string;
+  /** The topic the conductor dispatched under (its handle). */
+  topic: string;
+  /** Derived live state — same vocabulary as "Working on". */
+  state: ActivityState;
+  queued: number;
+  lastActivityAt: number;
+  /** How many relay seeds this worker has produced so far. */
+  relays: number;
+}
+
+/**
+ * The conductor agent's orchestration state for one flagged
+ * folder. `frozen` halts new dispatches server-side; `autopilot`
+ * off makes dispatch propose instead of act.
+ */
+export interface ConductorInfo {
+  folder: string;
+  agentName?: string;
+  frozen: boolean;
+  autopilot: boolean;
 }

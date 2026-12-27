@@ -300,6 +300,64 @@ fence each worktree runs (row chip). The CLI equivalent is
 Full configuration and behavior reference:
 [docs/supervisor.md](./docs/supervisor.md).
 
+## Conductor mode — one chat that orchestrates the rest
+
+Voir can host a **conductor**: one long-lived chat whose job is
+routing your input. You say "the CSV import is broken again and
+also what's the weather in Manila"; it answers what it can in place
+and dispatches the rest into the right existing sessions, then
+relays each result back into the conductor thread when it settles.
+You are never blocked waiting — the conductor spends its time
+routing, not running turns.
+
+It is opt-in and lives *beside* classic Voir (same app, same session
+store, same deep links):
+
+```sh
+# one-shot, in a scratch folder:
+cd ~/conductor && acp-spawn --agent pi-acp --name conductor \
+  --ui http://127.0.0.1:9000 --conductor
+
+# or supervised, so it survives reboots:
+voir-supervisor add ~/conductor --preset pi-fenced --role conductor
+```
+
+Then set `VOIR_ORCHESTRATOR_TOKEN` in the repo `.env` (the
+orchestration MCP server fails closed without it) and open **`/c`** —
+or tap the Conductor row on the home view.
+
+What you get there:
+
+- **A fleet board** above the chat: every session the conductor
+  dispatched to, its live state, and two switches — **autopilot**
+  (off = dispatches propose first, act on your approval) and
+  **freeze** (halt new dispatches; nothing running is killed).
+- **Session chips** — `voir:s:<id>` in prose renders as a tappable
+  chip with a live state dot.
+- **Turn attribution** — an answer group is headed `↳ re: …`, the
+  message it answers, so interleaved subjects stay traceable.
+- **Attributed pushes** — when a turn settles while you are away,
+  the notification says which message or topic it answers.
+
+The agent's half: two MCP servers, registered by the `voir-info`
+extension only for role-flagged sessions — `voir` (the Info board,
+every agent) and `voir-orchestrator` (`fleet_inventory`,
+`session_digest`, `search_transcripts`, and for conductors
+`dispatch` / `send_to_session`; digest agents get `set_digests`).
+Budgets are enforced **server-side** (`VOIR_CONDUCTOR_BUDGET`, default
+3 dispatches per human turn; `VOIR_CONDUCTOR_RELAY_GRANT`, default 1
+per relayed settle; `VOIR_CONDUCTOR_CHAIN_MAX`, default 3 autonomous
+turns deep) and refusals come back as structured data the agent can
+read out loud. Nothing about the guardrails lives in a prompt.
+
+A cheap-model **digest agent** (`acp-spawn --digest`) keeps one-line
+summaries of every session; voir batches dirty sessions into it and
+the conductor's `fleet_inventory` reads them, so routing does not
+need every transcript in context. The digests also make classic
+Voir's session picker searchable by meaning instead of by title.
+
+Design, contracts and honest gaps: [docs/conductor.md](./docs/conductor.md).
+
 ## Install it on your phone (PWA)
 
 Voir is an installable progressive web app: manifest, service

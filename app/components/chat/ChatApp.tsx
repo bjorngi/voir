@@ -9,7 +9,14 @@ import type { ChatLoaderData } from "~/routes/chat";
 import { folderUrl, sessionUrl } from "~/lib/urls";
 import { shortPath } from "~/lib/format";
 import { postSessionStatus, useSessionStatus } from "~/lib/hooks";
-import type { ActivityRow, SessionStatus, SessionSummary } from "~/lib/chat-types";
+import type {
+  ActivityRow,
+  ConductorInfo,
+  FleetRow,
+  FolderSummary,
+  SessionStatus,
+  SessionSummary,
+} from "~/lib/chat-types";
 import { useSpeechSynthesis } from "~/lib/use-tts";
 import { usePush } from "~/lib/use-push";
 import { WorkingOnSection } from "~/components/ActiveSessions";
@@ -21,10 +28,21 @@ import { ChangesView } from "~/components/ChangesView";
 import { FileExplorer } from "~/components/FileExplorer";
 import { InfoView } from "~/components/InfoView";
 import { ChatView } from "./ChatView";
+import { FleetBoard } from "./FleetBoard";
 import { ShowBarButton, TopBar, type ChangesBadge } from "./TopBar";
 import type { ConnState } from "./ChatView";
 
-export function ChatApp({ data }: { data: ChatLoaderData }) {
+export function ChatApp({
+  data,
+  conductor,
+}: {
+  data: ChatLoaderData;
+  /** The /c surface's fleet board payload (docs/conductor.md).
+   *  Present only when the conductor route rendered this shell —
+   *  a prop, not a field sniffed off the loader union, so the
+   *  classic chat payload stays exactly what it was. */
+  conductor?: ConductorInfo & { fleet: FleetRow[] };
+}) {
   const [pickerOpen, setPickerOpen] = useState(false);
   // Voice conversation mode: the mode flag lives here (the Header
   // renders the toggle), the actual machine lives in ChatView.
@@ -139,8 +157,8 @@ export function ChatApp({ data }: { data: ChatLoaderData }) {
     data.k === "folders"
       ? "Folders"
       : data.k === "chat"
-        ? (data.session.title ?? "Chat")
-        : shortPath(data.folder.path);
+          ? (data.session.title ?? "Chat")
+          : shortPath(data.folder.path);
   const contextTitle =
     data.k === "folders" ? undefined : shortPath(data.folder.path);
   const busy = data.k === "chat" ? data.session.busy : undefined;
@@ -247,7 +265,26 @@ export function ChatApp({ data }: { data: ChatLoaderData }) {
         {data.k === "sessions" && (
           <SessionsView data={data} onPick={() => setPickerOpen(false)} />
         )}
-        {data.k === "chat" && (
+        {data.k === "chat" && conductor && (
+          // /c (docs/conductor.md): the fleet board rides above the
+          // same ChatView the classic route renders.
+          <div className="flex h-full min-h-0 flex-col">
+            <FleetBoard seed={conductor} />
+            <div className="min-h-0 flex-1">
+              <ChatView
+                data={data}
+                onConnection={setConn}
+                sheetOpen={sheetOpen}
+                onSheetOpenChange={setSheetOpen}
+                onModelLabel={setModelLabel}
+                tts={tts}
+                voiceActive={voiceActive}
+                onVoiceActiveChange={setVoiceActive}
+              />
+            </div>
+          </div>
+        )}
+        {data.k === "chat" && !conductor && (
           <ChatView
             data={data}
             onConnection={setConn}
@@ -315,6 +352,7 @@ function FoldersView({
   // "where is the ball" answer.
   return (
     <div className="scrollbar-hide h-full overflow-y-auto">
+      {data.conductor && <ConductorRow info={data.conductor} onPick={onPick} />}
       <WorkingOnSection
         rows={activeRows}
         onUnstar={onUnstar}
@@ -331,6 +369,41 @@ function FoldersView({
         ))}
       </ul>
     </div>
+  );
+}
+
+/**
+ * The conductor entry (docs/conductor.md): one row above the
+ * shortlist when a role-flagged agent is registered. The conductor
+ * is a single long-lived chat, so it is not a "Working on" row —
+ * it is a destination.
+ */
+function ConductorRow({
+  info,
+  onPick,
+}: {
+  info: { folder: string; agentName?: string };
+  onPick: () => void;
+}) {
+  return (
+    <section aria-label="Conductor" className="border-b border-neutral-800">
+      <a
+        href="/c"
+        onClick={onPick}
+        data-testid="conductor-link"
+        className="flex items-baseline gap-2 px-4 py-3 active:bg-neutral-900"
+      >
+        <span className="font-mono text-[11px] uppercase tracking-widest text-emerald-400">
+          conductor
+        </span>
+        <span className="min-w-0 flex-1 truncate text-sm text-neutral-100">
+          Everything, in one chat
+        </span>
+        <span className="shrink-0 font-mono text-[10px] text-neutral-600">
+          {info.agentName ?? "default"}
+        </span>
+      </a>
+    </section>
   );
 }
 
@@ -500,5 +573,43 @@ function NewSessionAction({ folder }: { folder: string }) {
         + New chat
       </button>
     </form>
+  );
+}
+
+
+/**
+ * /c with no role-flagged agent registered (docs/conductor.md): the
+ * recipe instead of a dead end — how to launch a conductor. Rendered
+ * by the conductor route itself, so the classic shell never carries
+ * this state.
+ */
+export function ConductorEmpty() {
+  return (
+    <div className="scrollbar-hide h-full overflow-y-auto">
+      <div
+        className="mx-auto max-w-2xl px-6 py-10"
+        data-testid="conductor-empty"
+      >
+        <h1 className="text-lg font-semibold text-neutral-100">Conductor</h1>
+        <p className="mt-2 text-[14px] leading-relaxed text-neutral-400">
+          One chat that orchestrates the others — dispatch work to sessions,
+          get results relayed back, never wait. To enable it, register an agent
+          with the conductor role:
+        </p>
+        <pre className="mt-3 overflow-x-auto border border-neutral-800 bg-neutral-900 p-3 font-mono text-[12px] text-neutral-300">
+          {"cd /path/to/conductor-worktree\nacp-spawn --agent pi-acp --name conductor --ui <UI_URL> --conductor"}
+        </pre>
+        <p className="mt-2 text-[12px] text-neutral-600">
+          {
+            "(or: voir-supervisor add <dir> --preset <p> --role conductor). Set VOIR_ORCHESTRATOR_TOKEN in the repo .env, then reload this page."
+          }
+        </p>
+        <p className="mt-6 text-[13px] text-neutral-500">
+          <a href="/" className="text-blue-400 underline underline-offset-2">
+            ← back to your folders
+          </a>
+        </p>
+      </div>
+    </div>
   );
 }

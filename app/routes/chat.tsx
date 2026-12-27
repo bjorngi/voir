@@ -5,6 +5,7 @@ import {
   folderSummary,
   activeSnapshot,
 } from "~/lib/sessions.server";
+import { primaryConductor } from "~/lib/orchestrator.server";
 import { sessionStatusStore } from "~/lib/session-status.server";
 import { folderInfoStore } from "~/lib/folder-info.server";
 import { diffFiles, diffSummary, type DiffResult } from "~/lib/diff.server";
@@ -172,12 +173,21 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   // the listSessions pass above just hydrated.
   const active = await activeSnapshot();
 
+  // The conductor link (docs/conductor.md): when a role-flagged
+  // agent is registered, /c is one tap from home — a phone can't
+  // type a URL.
+  const conductorState = primaryConductor();
+  const conductor = conductorState
+    ? { folder: conductorState.path, agentName: conductorState.agentName }
+    : null;
+
   if (p.k === "folders") {
     return {
       k: "folders" as const,
       tree: grouped.map((folder) => ({ folder, sessions: folder.sessions })),
       folders: grouped,
       active,
+      conductor,
     };
   }
 
@@ -191,6 +201,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
       tree: grouped.map((f) => ({ folder: f, sessions: f.sessions })),
       folders: grouped,
       active,
+      conductor,
     };
   }
 

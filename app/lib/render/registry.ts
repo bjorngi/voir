@@ -253,6 +253,13 @@ export const INLINE_MODULES: InlineModule[] = [
     load: () => import("./modules/ha-entity"),
   },
   {
+    id: "session-ref",
+    prefix: "voir:s:",
+    guide:
+      'Inline `voir:s:<sessionId>` spans render as live session chips (title + working/waiting dot, tap opens the chat). Emit them when referencing another chat — e.g. after dispatching work: `voir:s:<the id you dispatched to>`.',
+    load: () => import("./modules/session-ref"),
+  },
+  {
     id: "file-image",
     prefix: "file:",
     guide:

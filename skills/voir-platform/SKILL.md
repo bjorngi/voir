@@ -1,6 +1,6 @@
 ---
 name: voir-platform
-description: How voir (the chat host) works for agents attached to it via ACP/voir — the machine inbox for seeding conversations, session/folder model, push notifications, the file-image seam, upload/serve routes, environment (VOIR/ACP_FOLDER, VOIR_INBOX_TOKEN), and which agent capabilities voir reads (promptCapabilities, model vision _meta). Load when you want to integrate with voir programmatically — seed conversations from scripts/triggers, push content into voir, understand what the host renders or persists, or debug host-agent interaction.
+description: How voir (the chat host) works for agents attached to it via ACP/voir — the machine inbox for seeding conversations, session/folder model, push notifications, conductor mode (the orchestration MCP toolset — fleet_inventory, session_digest, search_transcripts, dispatch, send_to_session, set_digests), the file-image seam, upload/serve routes, environment (VOIR/ACP_FOLDER, VOIR_INBOX_TOKEN, VOIR_ORCHESTRATOR_TOKEN), and which agent capabilities voir reads (promptCapabilities, model vision _meta). Load when you want to integrate with voir programmatically — seed conversations from scripts/triggers, dispatch work into other sessions, push content into voir, understand what the host renders or persists, or debug host-agent interaction.
 ---
 
 # Voir platform — how the host works (agent integration reference)
@@ -91,6 +91,69 @@ POST /api/folder-info                        (X-Voir-Token)
 ```
 
 - Design + the MCP endpoint's own contract: `docs/folder-info.md`.
+
+## Conductor mode — dispatching into other sessions
+
+When a session is launched with a role flag, voir registers a second
+MCP server, **`voir-orchestrator`** (`VOIR_ORCHESTRATOR=1` for a
+conductor, `VOIR_DIGEST=1` for the digest agent;
+`VOIR_ORCHESTRATOR_TOKEN` in the repo `.env`; the bind carries
+`?folder=<yours>&agent=<name>`). Without the role it is simply not
+there — classic sessions see only the `voir` board server.
+
+Read tools, available to **every** role-flagged agent:
+
+- `fleet_inventory` — every registered folder (agent, role, fence,
+  liveness) and every session with live state, fresh digest, and
+  whether you own it. Call this FIRST when routing: prefer continuing
+  an existing session over creating one.
+- `session_digest {folder, sessionId}` — title, size, first user turn,
+  latest exchange, stored digest. Cheaper than replaying.
+- `search_transcripts {query}` — cross-session content search with
+  snippets.
+
+Conductor-only writes:
+
+- `dispatch {folder, topic, brief, sessionId?, title?, report?}` —
+  seeds `brief` as a turn in a new or existing session there and puts
+  it on the fleet board. With `report: true` (default) its result is
+  **relayed back into your chat** when it settles — you are never
+  blocked waiting, so never poll or sleep on a dispatch.
+- `send_to_session {sessionId, brief, topic?, report?}` — follow-up to
+  a session you own (same budgets).
+
+Digest-agent-only write: `set_digests {digests: [{folder, sessionId,
+text}]}` — one ≤200-char summary per session in the batch.
+
+**Budgets are server-enforced, never prompt-enforced.** A human turn
+grants `VOIR_CONDUCTOR_BUDGET` dispatches (default 3); a relayed
+settle grants `min(left, VOIR_CONDUCTOR_RELAY_GRANT)` (default 1);
+autonomous chains stop at `VOIR_CONDUCTOR_CHAIN_MAX` (default 3). A
+refusal is **data, not an error**:
+
+```json
+{ "refused": "budget", "grant": 1, "spent": 1, "budgetLeft": 0,
+  "note": "…tell the user, or ask them to send another message" }
+```
+
+`refused` ∈ `frozen` | `confirm` | `budget` | `chain` | `unresolved`.
+On `confirm` (autopilot off) present the proposal to the user and
+re-call the same tool with `confirm: true` once they approve. On
+`frozen`, new dispatches are halted — running work continues; say so
+and stop proposing.
+
+**Referencing sessions in prose**: backtick `voir:s:<sessionId>` and
+voir renders a live chip (title + working/waiting dot, tap opens the
+chat). Use it whenever you mention a session you dispatched to.
+
+**Attribution**: every agent message you emit while a turn runs is
+paired back to the user message that started it, shown as `↳ re: …`
+above the answer group; settle pushes quote the same subject. Keep the
+matching subject in one contiguous reply — interleaving two unrelated
+answers in one turn makes both harder to attribute, even though the
+host pairs them correctly.
+
+Design and honest gaps: `docs/conductor.md`.
 
 ## What voir reads from you (capabilities)
 

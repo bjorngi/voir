@@ -46,10 +46,14 @@ import { fileURLToPath } from "node:url";
  * to env for its own flags (AGENT, NAME, UI, PORT, BIND, URL), so
  * loading the server's whole .env would hijack launchers with the
  * server's PORT (=9000) and friends. Only the values agents need
- * in their spawn env belong here — today: VOIR_INFO_TOKEN, the
- * folder-info write token (docs/folder-info.md).
+ * in their spawn env belong here — today:
+ *   VOIR_INFO_TOKEN           folder-info write token (docs/folder-info.md)
+ *   VOIR_ORCHESTRATOR_TOKEN   orchestration MCP token (docs/conductor.md
+ *                             — the conductor's dispatch tools and the
+ *                             digest agent's set_digests auth; same
+ *                             fail-closed class as the info token)
  */
-const REPO_ENV_KEYS = ["VOIR_INFO_TOKEN"];
+const REPO_ENV_KEYS = ["VOIR_INFO_TOKEN", "VOIR_ORCHESTRATOR_TOKEN"];
 
 export function loadRepoEnv() {
   const path = join(dirname(fileURLToPath(import.meta.url)), "..", ".env");

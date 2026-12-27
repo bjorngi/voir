@@ -483,3 +483,49 @@ test("navigate — back to folders from a chat", async ({ page }) => {
     page.getByRole("link", { name: SHORT_B, exact: true }),
   ).toBeVisible();
 });
+
+/**
+ * The conductor surface (docs/conductor.md). `/c` is a skin over a
+ * role-flagged folder — the dev stack spawns `mock-conductor`
+ * (MOCK_VARIANT=c, its own seed ids) — so this is the same shell
+ * plus the fleet board. Reached from the home row, because a phone
+ * cannot type a URL.
+ */
+test("conductor — home row opens /c, the fleet board and chips render", async ({
+  page,
+}) => {
+  await gotoHome(page);
+
+  // The entry point: one row above the shortlist, only when a
+  // conductor-role agent is registered.
+  const row = page.getByTestId("conductor-link");
+  await expect(row).toBeVisible();
+  await row.click();
+  await page.waitForLoadState("networkidle");
+
+  // The board: the conductor switch strip with both toggles.
+  const board = page.getByTestId("fleet-board");
+  await expect(board).toBeVisible();
+  await expect(board.getByRole("button", { name: /^autopilot|^propose$/ })).toBeVisible();
+  await expect(board.getByRole("button", { name: /^freeze$|^frozen$/ })).toBeVisible();
+
+  // The conductor chat is the same ChatView: the seeded triage
+  // transcript replays and a `voir:s:` reference renders as a
+  // live chip that deep-links into the worker session.
+  await expect(page.getByText("Morning. What's worth my attention today?")).toBeVisible();
+  const chip = page.getByTestId("session-chip").first();
+  await expect(chip).toBeVisible();
+  await expect(chip).toHaveAttribute("href", /\/f\/.*\/s\//);
+
+  // Freeze is server-enforced state, not a local toggle: the label
+  // flips, and flipping it back restores "freeze". (Leaves the
+  // stack unfrozen for the display projects that follow.)
+  const freeze = board.getByRole("button", { name: /^freeze$|^frozen$/ });
+  await freeze.click();
+  await expect(board.getByRole("button", { name: "frozen" })).toBeVisible();
+  await board.getByRole("button", { name: "frozen" }).click();
+  await expect(board.getByRole("button", { name: "freeze" })).toBeVisible();
+
+  // No sideways leak with the board + chat stacked on a 390px pane.
+  await expectNoHorizontalOverflow(page, "/c");
+});

@@ -229,7 +229,8 @@ class Supervisor {
     return p;
   }
 
-  /** The actual start (shared by all startAgent callers) */
+  /**
+   * The actual start (shared by all startAgent callers) */
   async launchEntry(entry, cmd, reason) {
     const key = this.entryKey(entry);
     if (!existsSync(entry.dir) || !statSync(entry.dir).isDirectory()) {
@@ -243,8 +244,16 @@ class Supervisor {
       // VOIR_UI_URL + VOIR_INFO_TOKEN let env-gated agent
       // extensions find the host (extensions/voir-info
       // registers voir's MCP server from these; the token
-      // rides process.env inheritance).
-      env: { VOIR_UI_URL: this.ui },
+      // rides process.env inheritance). A role-flagged entry
+      // (conductor / digest — docs/conductor.md) additionally
+      // gets its role env gate + name so the orchestration MCP
+      // binds to the right agent.
+      env: {
+        VOIR_UI_URL: this.ui,
+        ...(entry.role === "conductor" ? { VOIR_ORCHESTRATOR: "1" } : {}),
+        ...(entry.role === "digest" ? { VOIR_DIGEST: "1" } : {}),
+        ...(entry.role ? { VOIR_AGENT_NAME: key } : {}),
+      },
       onChildExit: (code, signal) => this.onChildExit(key, code, signal),
     });
     const registrar = createRegistrar({
@@ -261,6 +270,7 @@ class Supervisor {
         preset: entry.preset,
         presetOptions: Object.keys(this.presets),
         supervisor: this.supervisorCoords(),
+        ...(entry.role ? { role: entry.role } : {}),
       }),
     });
     // register() retries forever on its own; the supervisor
@@ -421,6 +431,7 @@ class Supervisor {
                 name: key,
                 dir: entry.dir,
                 preset: entry.preset,
+                ...(entry.role ? { role: entry.role } : {}),
                 status: run
                   ? "running"
                   : crashes
@@ -463,7 +474,11 @@ class Supervisor {
             typeof body.name === "string" && body.name.trim()
               ? body.name.trim()
               : randomName(preset);
-          const entry = { dir, preset, name };
+          const role =
+            body.role === "conductor" || body.role === "digest"
+              ? body.role
+              : undefined;
+          const entry = role ? { dir, preset, name, role } : { dir, preset, name };
           const key = this.entryKey(entry);
           if (this.agents.some((e) => this.entryKey(e) === key)) {
             return json(409, { error: `Agent ${JSON.stringify(key)} already exists` });
@@ -657,6 +672,7 @@ function parseFlags(argv) {
     else if (a === "--state") flags.state = argv[++i];
     else if (a === "--preset") flags.preset = argv[++i];
     else if (a === "--name") flags.name = argv[++i];
+    else if (a === "--role") flags.role = argv[++i];
     else if (a === "--api-port") flags.apiPort = Number(argv[++i]);
     else if (a === "-h" || a === "--help") {
       printHelp();
@@ -671,8 +687,11 @@ function printHelp() {
 
 Commands:
   run                    run the daemon (default when no command given)
-  add <dir> --preset <p> [--name <n>]   launch an agent in <dir> and
+  add <dir> --preset <p> [--name <n>] [--role <r>]
+                                        launch an agent in <dir> and
                                         persist it in the state file
+                                        (role: conductor | digest —
+                                        docs/conductor.md)
   set <name|dir> --preset <p>           switch the agent's preset —
                                         restarts it under the new command
   rm <name|dir>          stop the agent and remove it from state
@@ -713,6 +732,7 @@ function printAgents(rows) {
     const several = (dirs.get(r.dir) ?? 0) > 1;
     console.log(
       `${glyph} ${String(r.preset ?? "?").padEnd(16)} ${r.dir}` +
+        (r.role ? `  [${r.role}]` : "") +
         (several ? `  (name: ${r.name})` : "") +
         (r.crashes > 0 ? `  (crashes: ${r.crashes})` : ""),
     );
@@ -750,7 +770,10 @@ async function main() {
 
   if (cmd === "add") {
     const dir = positional[1];
-    if (!dir || !flags.preset) die("usage: add <dir> --preset <p> [--name <n>]");
+    if (!dir || !flags.preset) die("usage: add <dir> --preset <p> [--name <n>] [--role conductor|digest]");
+    if (flags.role && flags.role !== "conductor" && flags.role !== "digest") {
+      die(`unknown role ${JSON.stringify(flags.role)} — conductor or digest`, 1);
+    }
     const daemon = await findDaemon(paths.state);
     if (daemon) {
       const res = await fetch(`http://127.0.0.1:${daemon.port}/agents`, {
@@ -763,6 +786,7 @@ async function main() {
           dir: dir.replace(/~\/?/, homedir()),
           preset: flags.preset,
           ...(flags.name ? { name: flags.name } : {}),
+          ...(flags.role ? { role: flags.role } : {}),
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -784,6 +808,7 @@ async function main() {
       dir: dir.replace(/~\/?/, homedir()),
       preset: flags.preset,
       name: flags.name ?? randomName(flags.preset),
+      ...(flags.role ? { role: flags.role } : {}),
     });
     atomicWriteJson(paths.state, agents);
     console.log(
@@ -891,6 +916,7 @@ async function main() {
         name: e.name ?? e.preset,
         preset: e.preset,
         dir: e.dir,
+        ...(e.role ? { role: e.role } : {}),
       })),
     );
     return;

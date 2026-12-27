@@ -1,5 +1,4 @@
 import type { Route } from "./+types/api.inbox";
-import type { ChatMessage } from "~/lib/chat-types";
 import { sendPush } from "~/lib/push.server";
 import { sessionManager } from "~/lib/sessions.server";
 import { sessionUrl } from "~/lib/urls";
@@ -13,32 +12,26 @@ import { sessionUrl } from "~/lib/urls";
  *     "prompt":  "Summarize today's report.", // first user turn
  *     "from":    "cron/backup-check",        // optional origin marker
  *     "title":   "backup check",             // optional session title
- *     "notify":  "on-settle"                 // on-create | on-settle | both | none
+ *     "notify":  "on-settle"                  // on-create | on-settle | both | none
  *   }
  *   → 201 { sessionId, folder, url }
  *
- * voir creates the session (ACP requires the client to do it),
- * sends the prompt as the first user turn prefixed with a
- * `[from: …]` origin marker, and pushes a Web Push notification so
- * a closed phone can tap straight into the conversation and reply
- * — the reply continues the same ACP session with full context.
+ * voir seeds the conversation through the same path every
+ * machine lane uses (sessionManager.seedConversation — the
+ * inbox, the conductor's dispatches, the relay loop and the
+ * digest pipeline share one create-or-target + seed
+ * implementation), with a `[from: …]` provenance marker the user
+ * and the agent both see.
  *
- * If VOIR_INBOX_TOKEN is unset the endpoint is off (503). Unlike
- * the design doc's "reject non-loopback requesters" fallback, a
- * web Request doesn't reliably expose the peer address, so we
- * don't pretend to be able to check it.
- *
- * `notify: "on-settle"` (the default) waits for the agent's turn
- * to finish and pushes the reply excerpt — "you have an answer
- * waiting". `on-create` pushes immediately so the user can watch
- * the turn stream live. `none` never pushes — for machine-seeded
- * lanes that create conversations for later reading (e.g. the
- * alert-bridge warning lane, or quiet-hours criticals whose push
- * is deferred and fired later via /api/notify/test).
- *
- * Pushes are suppressed while a viewer has the session's SSE
- * stream open (listener count >1 = someone is watching besides
- * this watcher).
+ * Push policy (docs/conductor.md — push policy):
+ *   - "on-create" pushes immediately (watch the turn stream).
+ *   - The reply-at-settle push is GENERALIZED (sessions.server:
+ *     every un-muted turn pushes its reply when nobody is
+ *     watching the stream), so "on-settle"/"both" need no
+ *     per-lane watcher here — and every human conversation in
+ *     classic voir gets it too.
+ *   - "none" marks the input muted: silent lane (the alert
+ *     bridge's quiet-hours warnings), no push either way.
  */
 
 const NOTIFY_MODES = ["on-create", "on-settle", "both", "none"] as const;
@@ -115,15 +108,26 @@ export async function action({ request }: Route.ActionArgs) {
   const title = typeof body.title === "string" ? body.title : undefined;
   const from = typeof body.from === "string" && body.from.trim() ? body.from.trim() : null;
 
-  // Create the session and seed the first user turn. The origin
-  // marker makes provenance visible to both the user and pi.
-  const session = await sessionManager.createSession(
-    state.path,
-    title,
-    agent,
-  );
+  // Seed through the shared machine lane (sessionManager.
+  // seedConversation): fresh session (no sessionId passed), the
+  // prompt carries the provenance marker, and the origin decides
+  // the push policy — `none` mutes the generalized settle push,
+  // every other mode leaves it armed.
   const text = from ? `[from: ${from}] ${prompt}` : prompt;
-  sessionManager.sendMessage(state.path, session.id, [{ type: "text", text }]);
+  const session = await sessionManager.seedConversation({
+    folder: state.path,
+    agent,
+    title,
+    prompt: text,
+    origin: {
+      kind: "seed",
+      from: from ?? "inbox",
+      // The settle push's subject line (pushSubject): the
+      // conversation's title, falling back to the generic line.
+      topic: title ?? "conversation update",
+      mute: notify === "none",
+    },
+  });
 
   const url = sessionUrl(state.path, session.id);
 
@@ -137,64 +141,11 @@ export async function action({ request }: Route.ActionArgs) {
       sessionId: session.id,
     }).then((r) => logPush("on-create", r.sent, r.disabled));
   }
-
-  if (notify === "on-settle" || notify === "both") {
-    armSettlePush(state.path, session.id, title ?? defaultTitle());
-  }
+  // on-settle: armed globally — the settle push in
+  // sessions.server fires when the turn lands (suppressed when a
+  // viewer watches, muted when notify=none).
 
   return Response.json({ sessionId: session.id, folder: state.path, url }, { status: 201 });
-}
-
-/**
- * Watch the session for turn completion, then push the agent's
- * reply excerpt. Detaches on the first settle; if the folder or
- * session dies first ("Folder unregistered" error message), the
- * push just never fires — the inbox request already got its 201.
- */
-function armSettlePush(folder: string, sessionId: string, title: string): void {
-  const unsubscribe = sessionManager.subscribe(sessionId, (msg: ChatMessage) => {
-    if (msg.kind === "busy" && msg.busy === false) {
-      unsubscribe();
-      // Count after our own removal: any remaining listener is a
-      // live SSE viewer — the user is already watching this turn,
-      // a push would be noise.
-      if (sessionManager.listenerCount(sessionId) > 0) return;
-      const session = sessionManager.getSession(folder, sessionId);
-      const reply = lastAgentText(session?.messages ?? []);
-      const res = sendPush({
-        title: `Voir — ${title}`,
-        body: reply ? excerpt(reply) : "The agent has replied.",
-        url: sessionUrl(folder, sessionId),
-        tag: `voir:${sessionId}`,
-        folder,
-        sessionId,
-      });
-      void res.then((r) => logPush("on-settle", r.sent, r.disabled));
-      return;
-    }
-    if (msg.kind === "error") {
-      // The turn errored (agent down, folder unregistered mid-turn).
-      // Tell the user rather than leaving the notification missing.
-      unsubscribe();
-      if (sessionManager.listenerCount(sessionId) > 0) return;
-      void sendPush({
-        title: `Voir — ${title}`,
-        body: `Turn failed: ${excerpt(msg.text ?? "unknown error")}`,
-        url: sessionUrl(folder, sessionId),
-        tag: `voir:${sessionId}`,
-        folder,
-        sessionId,
-      }).then((r) => logPush("on-settle(error)", r.sent, r.disabled));
-    }
-  });
-}
-
-function lastAgentText(messages: ChatMessage[]): string | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role === "agent" && m.kind === "text" && m.text) return m.text;
-  }
-  return null;
 }
 
 function excerpt(text: string): string {
@@ -208,8 +159,4 @@ function logPush(mode: string, sent: number, disabled: boolean): void {
   } else {
     console.log(`[inbox] push ${mode}: delivered to ${sent} device(s)`);
   }
-}
-
-function defaultTitle(): string {
-  return `inbox ${new Date().toISOString().slice(11, 16)}`;
 }

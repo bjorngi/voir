@@ -29,7 +29,7 @@
 //   - ping                  → { ok: true }
 //
 //   Seeded sessions: a pre-populated history for the dev compose
-//   (MOCK_VARIANT=a|b picks the flavour — see SEED_SESSIONS).
+//   (MOCK_VARIANT=a|b|c picks the flavour — see SEED_SESSIONS).
 //
 // Streaming cadence is deliberately slow (a small delay between chunks)
 // so the chat UI's "streaming" cursor is visible during a turn.
@@ -151,14 +151,15 @@ const COMMANDS = [
 // stable id (slug + index) so re-opening the same session
 // after a server round-trip finds the same record.
 //
-// MOCK_VARIANT picks the set: "a" and "b" give the two dev
+// MOCK_VARIANT picks the set: "a", "b" and "c" give the dev
 // folders distinct flavours (bin/dev.mjs and docker-compose
 // set it — project-a is app work, project-b is the experiments
-// repo), while unset serves the shared seeds plus the "a"
-// extras, so a bare `acp-spawn … mock-acp.mjs` still looks
-// like a lived-in worktree. Ages are staggered deliberately —
-// minutes, hours and days — so the sidebar exercises its
-// time formatting across the whole range.
+// repo, c is the conductor's orchestration chat), while unset
+// serves the shared seeds plus the "a" extras, so a bare
+// `acp-spawn … mock-acp.mjs` still looks like a lived-in
+// worktree. Ages are staggered deliberately — minutes, hours
+// and days — so the sidebar exercises its time formatting
+// across the whole range.
 const SHARED_SEEDS = [
   { title: "What is Voir?", minutesAgo: 5 },
   { title: "Rich content tour", minutesAgo: 10 },
@@ -174,11 +175,23 @@ const VARIANT_B_SEEDS = [
   { title: "Sandbox escape hatches", hoursAgo: 4 },
   { title: "Audit sample data", daysAgo: 2 },
 ];
+// The conductor folder (docs/conductor.md): the orchestration
+// chat. Its own variant keeps the seed ids namespaced (`seed-c-…`)
+// — voir dispatches session updates by sessionId across ALL
+// agents, so a third mock reusing "a" would cross-wire replays.
+// Seeds are shaped like a conductor's history: a briefing turn
+// that fanned out to the other two mock worktrees.
+const VARIANT_C_SEEDS = [
+  { title: "Monday triage", minutesAgo: 3 },
+  { title: "Ambient questions", minutesAgo: 26 },
+];
 const VARIANT = (process.env.MOCK_VARIANT ?? "").toLowerCase();
 const SEED_SESSIONS =
   VARIANT === "b"
     ? [...SHARED_SEEDS, ...VARIANT_B_SEEDS]
-    : [...SHARED_SEEDS, ...VARIANT_A_SEEDS];
+    : VARIANT === "c"
+      ? VARIANT_C_SEEDS
+      : [...SHARED_SEEDS, ...VARIANT_A_SEEDS];
 
 // Seed ids are namespaced by variant (or a per-boot tag when the
 // variant is unset): `seed-a-what-is-voir`, `seed-b-what-is-voir`.
@@ -729,6 +742,112 @@ const SEED_HISTORY = {
         "tag,418,0,0\n" +
         "```\n\n" +
         "Both bad rows are one-off authoring mistakes (line 1024 has a hand-typed timestamp, line 2531 a literal `null`), not a generator bug. I'd patch the two rows and call the sample clean for the demo.",
+    },
+  ],
+  // ── the conductor folder (variant c) ──────────────────────────
+  // A conductor chat reads as a briefing log: a human ask, the
+  // fan-out to two worker worktrees, and the relayed results
+  // arriving back with `voir:s:` session chips — the surface
+  // /c exists for (docs/conductor.md).
+  "Monday triage": [
+    { kind: "user", text: "Morning. What's worth my attention today? I have maybe two hours." },
+    {
+      kind: "thought",
+      text:
+        "Two hours and three worktrees. Check the fleet before proposing anything — " +
+        "an idle session with a question waiting beats starting something new.",
+    },
+    {
+      kind: "agent",
+      text:
+        "Two things are actually on fire, and one is a question I'd rather not guess at.\n\n" +
+        "Let me look at what the two worktrees are holding before I propose a schedule.",
+    },
+    {
+      kind: "tool",
+      toolCallId: "tc-fleet-1",
+      toolKind: "think",
+      title: "fleet_inventory",
+      status: "completed",
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text:
+              "Folders:\n- ~/dev-data/worktrees/project-a · agent mock-a · ok\n" +
+              "- ~/dev-data/worktrees/project-b · agent mock-b · ok\n\n" +
+              "Sessions:\n- Fix flaky E2E tests · project-a · waiting · digest: pinning the fixture seed\n" +
+              "- Parse CSV edge cases · project-b · waiting · digest: quote state machine",
+          },
+        },
+      ],
+    },
+    {
+      kind: "agent",
+      text:
+        "Here's the shape of it:\n\n" +
+        "- **project-a** is mid-fix on a flaky suite and is waiting on you: it wants to pin the fixture seed. That's a yes/no, not an hour.\n" +
+        "- **project-b** has a parse bug narrowed to one state machine; the fix is a few lines but nobody has asked for it yet.\n\n" +
+        "So: answer the fixture question first (30 seconds), then I'll dispatch the parse fix to run while you're reading.\n\n" +
+        "`voir:s:seed-a-fix-flaky-e2e-tests`\n" +
+        "`voir:s:seed-b-parse-csv-edge-cases`",
+    },
+    { kind: "user", text: "Yes — pin the seed. And yes, dispatch the parse fix." },
+    {
+      kind: "tool",
+      toolCallId: "tc-dispatch-1",
+      toolKind: "think",
+      title: "dispatch",
+      status: "completed",
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text:
+              "Dispatched \"parse: quote state machine\" → ~/dev-data/worktrees/project-b\n" +
+              "session: seed-b-parse-csv-edge-cases (existing)\n" +
+              "the result will be relayed into this chat when the worker settles\n" +
+              "budget left this turn: 2",
+          },
+        },
+      ],
+    },
+    {
+      kind: "agent",
+      text:
+        "Done — the parse fix is running in project-b and will report back here when it settles. " +
+        "You're free to go read; nothing in this chat is waiting on it.",
+    },
+    { kind: "user", text: "[from: worker parse: quote state machine] state: waiting" },
+    {
+      kind: "agent",
+      text:
+        "The parse fix landed clean: the state machine now tracks escaped quotes, and the sample " +
+        "CSV round-trips. Two follow-ups it didn't do, both cheap:\n\n" +
+        "1. Add a regression test for the escaped-quote row.\n" +
+        "2. The same bug shape exists in the TSV reader — worth the same fix.\n\n" +
+        "Want both, or just the test?\n\n`voir:s:seed-b-parse-csv-edge-cases`",
+    },
+  ],
+  "Ambient questions": [
+    { kind: "user", text: "What's the weather in Manila right now? And while you're at it — is the kitchen warm?" },
+    {
+      kind: "agent",
+      text:
+        "Manila is 31°C and humid, thunderstorms later this afternoon.\n\n" +
+        "The kitchen sensor reads `ha:sensor.kitchen_temperature` — warm enough that I'd leave " +
+        "the heater off.\n\n" +
+        "Nothing to dispatch for either — answering in place is cheaper than waking a session. " +
+        "If you want the heater schedule changed, say so and I'll route it.",
+    },
+    { kind: "user", text: "No, that's all. Thanks." },
+    {
+      kind: "agent",
+      text:
+        "Then the fleet is quiet: project-a is still waiting on the fixture answer, " +
+        "project-b has nothing pending. I'll stay out of the way.",
     },
   ],
 };

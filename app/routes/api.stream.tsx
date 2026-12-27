@@ -82,7 +82,11 @@ export async function loader({ params, request }: Route.LoaderArgs) {
         send("ping", { t: Date.now() });
       }, KEEP_ALIVE_INTERVAL_MS);
 
-      // 4) Subscribe to new messages
+      // 4) Subscribe to new messages, and count this connection
+      // as a live viewer (docs/conductor.md — push policy: a
+      // viewer watching a turn means the settle push must stay
+      // silent; internal watchers don't count).
+      const unview = sessionManager.markViewer(sessionId);
       const unsubscribe = sessionManager.subscribe(sessionId, (msg) => {
         send("message", msg);
       });
@@ -90,6 +94,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
       const onAbort = () => {
         clearInterval(keepAlive);
         unsubscribe();
+        unview();
         try {
           controller.close();
         } catch {}

@@ -143,9 +143,28 @@ if (!opts.telemetry) {
 // (see .env.example).
 process.env.VOIR_INFO_TOKEN ??= "dev-voir-info";
 
+// Same pattern for the orchestration MCP server (docs/conductor.md):
+// a KNOWN dev default so /orchestrator/mcp and the mock conductor's
+// toolset are exercisable out of the box. An exported value or the
+// repo .env wins — production sets a real one.
+process.env.VOIR_ORCHESTRATOR_TOKEN ??= "dev-voir-orchestrator";
+
 function materializeWorktree(fixture) {
   const src = join(ROOT, "dev-data", fixture.dir);
   const dst = join(WORKTREES, fixture.dir);
+  if (fixture.dir === "conductor") {
+    // The conductor folder is a plain scratch dir, not a sample
+    // worktree — the conductor chat is conversation, not code.
+    mkdirSync(dst, { recursive: true });
+    const notes = join(dst, "NOTES.md");
+    if (!existsSync(notes)) {
+      writeFileSync(
+        notes,
+        "# Conductor workspace\n\nDurable notes for the orchestration chat (docs/conductor.md).\nThe agent keeps cross-session memory here.\n",
+      );
+    }
+    return dst;
+  }
   if (existsSync(dst)) return dst;
   cpSync(src, dst, {
     recursive: true,
@@ -288,6 +307,19 @@ const MOCKS = [
     entry: "src/cli.ts",
     task: "EXPERIMENT.md",
     dirty: ["IDEAS.md", "README.md"],
+  },
+  {
+    // The conductor mock (docs/conductor.md): the same mock agent,
+    // role-flagged, in a plain scratch folder — /c's surface has
+    // content in the dev stack (fleet board, toggles, the chat
+    // itself) with no agent binary and no git fixture.
+    name: "mock-conductor",
+    dir: "conductor",
+    // Its own seed variant ("c"): seed ids must be globally unique
+    // across agents (voir dispatches session updates by sessionId),
+    // so a third mock may never reuse "a" or "b".
+    variant: "c",
+    role: "conductor",
   },
 ];
 
@@ -546,6 +578,7 @@ if (opts.mocks) {
         `http://127.0.0.1:${opts.port}`,
         // No --port: acp-spawn picks a free one, so several dev
         // stacks (interactive + e2e) can run side by side.
+        ...(m.role ? [`--${m.role}`] : []),
       ],
       cwd,
       // MOCK_VARIANT reaches the mock child through acp-spawn's
@@ -554,13 +587,13 @@ if (opts.mocks) {
     );
   }
 
-  // Wait until both folders are registered, then say so.
+  // Wait until the folders are registered, then say so.
   const wanted = MOCKS.map((m) => join(WORKTREES, m.dir));
   await waitFor("mock agents to register", async () => {
     const folders = await apiFolders().catch(() => []);
     return wanted.every((p) => folders.some((f) => f.path === p));
   }, 30_000);
-  console.log(`[dev] mock-a + mock-b registered (variants a/b)`);
+  console.log(`[dev] mock-a + mock-b registered (variants a/b) — mock-conductor registered (role: conductor)`);
 }
 
 console.log(`\n[dev] ▶ open http://127.0.0.1:${opts.port} — Ctrl-C to tear down\n`);

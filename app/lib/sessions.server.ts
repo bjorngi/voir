@@ -7,15 +7,18 @@ import {
 import { capture as captureTimeline } from "./timeline.server";
 import { withSpan } from "./otel.server";
 import { sessionStatusStore } from "./session-status.server";
+import { sessionUrl } from "./urls";
 import {
   rewriteImageMarkers,
   stripMediumMarker,
 } from "./composer-payload";
 import { resolveUploads } from "./uploads.server";
 import { scheduleSearchIndex } from "./search.server";
+import { sendPush } from "./push.server";
 import type {
   ActivityRow,
   ActivityState,
+  AgentRole,
   AvailableModel,
   AvailableMode,
   ChatMessage,
@@ -23,6 +26,7 @@ import type {
   ControlUpdate,
   FolderSummary,
   ImageRef,
+  InputOrigin,
   SessionSummary,
   SlashCommand,
 } from "./chat-types";
@@ -97,6 +101,76 @@ function listCacheTtlMs(): number {
   );
 }
 
+/**
+ * One queued input's turn bookkeeping (docs/conductor.md —
+ * Turn attribution). Every sendMessage pushes one of these;
+ * FIFO turn serialization (pi-acp's turnQueue) pairs each
+ * agent turn to the next unconsumed input mechanically.
+ *
+ *   inputId  the user message's id (the `replyTo` anchor the
+ *            UI scrolls to and the settle push quotes)
+ *   origin   human / relay / seed — what granted this turn
+ *            its dispatch budget, and whether its settle
+ *            should push
+ *   spent    dispatches charged against this input's budget
+ */
+export interface TurnInput {
+  inputId: string;
+  origin: InputOrigin;
+  spent: number;
+}
+
+/**
+ * Cross-module hooks owned by orchestrator.server.ts (the
+ * composition root — it registers these at module load for
+ * dispatch-registry pruning and the digest lane). sessions
+ * dynamically imports orchestrator.server on the first
+ * role registration / list prune, so classic voir runs pay
+ * nothing until the machinery exists, and every runtime
+ * (vite dev, serve, tests) gets the hooks without import
+ * cycles (sessions.server never statically imports back).
+ */
+export interface ServerHooks {
+  /** An agent-output update landed (live or replay) — the
+   *  digest lane's dirty marker. Cheap: one call per chunk. */
+  onAgentOutput?: (
+    folder: string | undefined,
+    sessionId: string,
+    session: SessionState,
+  ) => void;
+  /** listSessions pruned the status store — prune the dispatch
+   *  registry against the same known-id picture. */
+  onPrune?: (folder: string, known: Set<string>) => void;
+  /** A role-flagged agent registered (conductor / digest). */
+  onRole?: (path: string, role: AgentRole) => void;
+  /** A folder's agent fully unregistered. */
+  onFolderRemoved?: (path: string) => void;
+}
+
+let serverHooks: ServerHooks | undefined;
+let hooksLoad: Promise<unknown> | null = null;
+
+/** Registered by orchestrator.server.ts at its module load. */
+export function setServerHooks(hooks: ServerHooks): void {
+  serverHooks = hooks;
+}
+
+/**
+ * Load orchestrator.server (once per process) so its hooks
+ * register. Idempotent, fire-and-forget, never throws: the
+ * modules that depend on the hooks (dispatch registry, digest
+ * lane) are inert until they land, and orchestrator.server's
+ * own init scans existing folders so a registration that raced
+ * the import still gets picked up.
+ */
+function ensureServerHooks(): void {
+  if (!hooksLoad) {
+    hooksLoad = import("./orchestrator.server").catch((err) => {
+      console.error("[sessions] orchestrator load failed:", err);
+    });
+  }
+}
+
 class SessionManager {
   /** Keyed by agentKey(path, name) — one entry per agent. */
   private folders = new Map<string, FolderState>();
@@ -124,6 +198,7 @@ class SessionManager {
     preset?: string;
     presetOptions?: string[];
     supervisor?: { port: number; token?: string };
+    role?: AgentRole;
   }): Promise<FolderState> {
     const path = normalizeFolder(opts.path);
     const key = agentKey(path, opts.agentName);
@@ -141,10 +216,12 @@ class SessionManager {
       this.sweepPresetChange(existing, opts.preset);
       existing.presetOptions = opts.presetOptions;
       existing.supervisor = opts.supervisor;
+      if (opts.role !== undefined) existing.role = opts.role;
       // A successful registration POST is itself proof of life.
       existing.lastSeenAt = Date.now();
       if (existing.status === "degraded") existing.status = "ok";
       this.startHeartbeat(key);
+      this.maybeRoleHook(existing);
       return existing;
     }
 
@@ -178,11 +255,13 @@ class SessionManager {
       this.sweepPresetChange(existing, opts.preset);
       existing.presetOptions = opts.presetOptions;
       existing.supervisor = opts.supervisor;
+      if (opts.role !== undefined) existing.role = opts.role;
       // client.start() completed the initialize handshake: the
       // agent answered, so it is alive.
       existing.lastSeenAt = Date.now();
       existing.status = "ok";
       this.startHeartbeat(key);
+      this.maybeRoleHook(existing);
       return existing;
     }
 
@@ -205,12 +284,27 @@ class SessionManager {
       currentModeId: null,
       currentModelId: null,
       promptCapabilities: init.agentCapabilities?.promptCapabilities,
+      role: opts.role,
     };
     this.folders.set(key, state);
     this.clients.set(key, client);
 
     this.startHeartbeat(key);
+    this.maybeRoleHook(state);
     return state;
+  }
+
+  /**
+   * A role-flagged agent registered: make sure the
+   * orchestrator module (dispatch registry, digest lane, relay
+   * loop) is loaded, and tell it about the role. The first
+   * registration can race the dynamic import — orchestrator's
+   * own init scans listFolders() so it self-heals.
+   */
+  private maybeRoleHook(state: FolderState): void {
+    if (!state.role) return;
+    ensureServerHooks();
+    serverHooks?.onRole?.(state.path, state.role);
   }
 
   /**
@@ -392,6 +486,11 @@ class SessionManager {
       }
     }
     this.folders.delete(key);
+    // The agent is gone entirely: dispatch-registry entries and
+    // digest bookkeeping for this path can be dropped (the
+    // orchestrator module may not be loaded in classic runs —
+    // the hook is simply absent then).
+    serverHooks?.onFolderRemoved?.(path);
   }
 
   listFolders(): FolderState[] {
@@ -601,6 +700,9 @@ class SessionManager {
     // listSessions) needs the session registered up front.
     state.sessions.set(sessionId, session);
     state.activeSessionId = sessionId;
+    // The replay replaces the transcript from agent truth: any
+    // pairing bookkeeping against the old one is void.
+    this.clearInputBookkeeping(session);
     const replayStarted = Date.now();
     try {
       const res = await client.loadSession(sessionId, state.path);
@@ -757,6 +859,14 @@ class SessionManager {
       agents.length === this.agentsUnder(folder).length
     ) {
       sessionStatusStore.prune(folder, known);
+      // Same complete picture for the dispatch registry (docs/
+      // conductor.md): entries whose session the agent no
+      // longer knows are dropped + their relay watchers
+      // unsubscribed. Also the lazy-load trigger for the
+      // orchestrator hooks in classic-voir runs (no role folder
+      // ever registers there).
+      ensureServerHooks();
+      serverHooks?.onPrune?.(folder, known);
     }
     const answer = Array.from(merged.values()).sort(
       (a, b) => b.createdAt - a.createdAt,
@@ -984,10 +1094,103 @@ class SessionManager {
     return this.listeners.get(sessionId)?.size ?? 0;
   }
 
+  // -- Live-viewer tracking (docs/conductor.md — push policy) -------
+
+  /** SSE viewers per session id (api.stream marks on connect,
+   *  unmarks on abort). Distinct from listenerCount: internal
+   *  watchers (relay subscribers, settle watchers) subscribe but
+   *  are not viewers — pushes must fire while only they listen. */
+  private viewers = new Map<string, number>();
+
+  markViewer(sessionId: string): () => void {
+    this.viewers.set(sessionId, (this.viewers.get(sessionId) ?? 0) + 1);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const n = (this.viewers.get(sessionId) ?? 1) - 1;
+      if (n <= 0) this.viewers.delete(sessionId);
+      else this.viewers.set(sessionId, n);
+    };
+  }
+
+  viewerCount(sessionId: string): number {
+    return this.viewers.get(sessionId) ?? 0;
+  }
+
+  /**
+   * Resolve a session id across every registered folder (the
+   * `voir:s:<id>` chip and the MCP `send_to_session` tool don't
+   * know which worktree a session lives in). In-memory only:
+   * stubs hydrated from a cached list count, unknown ids don't.
+   */
+  lookupAnywhere(sessionId: string): {
+    state: FolderState;
+    session: SessionState;
+  } | undefined {
+    for (const state of this.folders.values()) {
+      const session = state.sessions.get(sessionId);
+      if (session) return { state, session };
+    }
+    return undefined;
+  }
+
+  /**
+   * Machine-seeded conversation (docs/two-way.md Mode 1, and
+   * conductor mode's dispatch/relay/digest lanes). The ONE
+   * create-or-target + seed path: the inbox POST, the
+   * conductor's `dispatch`/`send_to_session` tools, the relay
+   * loop and the digest batcher all go through here, so
+   * provenance markers, turn origins and push policy are
+   * consistent everywhere.
+   *
+   * `prompt` is the final text (callers add their own `[from: …]`
+   * provenance marker when they want one); `origin` rides the
+   * input queue (dispatch budgets, relay grants, settle-push
+   * muting). With `sessionId` the turn continues an existing
+   * conversation (loaded if voir doesn't hold it); without it a
+   * fresh session is created.
+   */
+  async seedConversation(opts: {
+    folder: string;
+    prompt: string;
+    title?: string;
+    agent?: string;
+    sessionId?: string;
+    origin: InputOrigin;
+  }): Promise<SessionState> {
+    const state = this.getFolder(opts.folder, opts.agent);
+    if (!state) {
+      throw new Error(
+        `Unknown folder ${opts.folder}. Register it first (POST /api/folders).`,
+      );
+    }
+    let session: SessionState | undefined;
+    if (opts.sessionId) {
+      const found = await this.findOrLoadSession(
+        opts.folder,
+        opts.sessionId,
+        opts.agent,
+      );
+      session = found?.session;
+    }
+    if (!session) {
+      session = await this.createSession(opts.folder, opts.title, opts.agent);
+    }
+    this.sendMessage(
+      opts.folder,
+      session.id,
+      [{ type: "text", text: opts.prompt }],
+      { origin: opts.origin },
+    );
+    return session;
+  }
+
   async sendMessage(
     folder: string,
     sessionId: string,
     content: ContentBlock[],
+    opts?: { origin?: InputOrigin },
   ): Promise<void> {
     const state = this.sessionAgent(folder, sessionId);
     const session = state?.sessions.get(sessionId);
@@ -1021,6 +1224,20 @@ class SessionManager {
     };
     session.messages.push(userMsg);
     this.broadcast(session, userMsg);
+
+    // Turn attribution (docs/conductor.md): record the input so
+    // the turn it starts can be paired back to this message.
+    // Human sends carry a full dispatch budget; relay seeds carry
+    // their grant; other seeds carry none.
+    const origin = opts?.origin ?? { kind: "human" as const };
+    const input: TurnInput = { inputId: userMsg.id, origin, spent: 0 };
+    (session.pendingInputs ??= []).push(input);
+    // Pre-bind when the session is idle: the next chunks this
+    // agent produces belong to this input. (The busy path binds
+    // at chunk time / turn advance — see bindInput.)
+    if (!session.busy && !session.turnStampOpen) {
+      this.bindInput(session, session.pendingInputs.shift()!);
+    }
 
     // If a turn is already in flight, pi-acp's session.prompt()
     // will queue this new message for delivery between turns
@@ -1111,11 +1328,18 @@ class SessionManager {
           role: "system",
           kind: "info",
           text: `Turn ended: ${res.stopReason}`,
+          replyTo: this.stampOf(session),
           at: Date.now(),
         };
         this.closeStreamingMessages(session);
         session.messages.push(sysMsg);
         this.broadcast(session, sysMsg);
+        // Attributed settle push + advance the pairing to the
+        // next queued input, before the finally — synchronous
+        // with the RPC settle so it beats the next queued
+        // turn's first chunks (pi-acp dispatches those after
+        // this response).
+        this.settleTurnStamp(state, session);
       }
     } catch (err) {
       this.closeStreamingMessages(session);
@@ -1130,10 +1354,15 @@ class SessionManager {
         role: "system",
         kind: "error",
         text: `Error: ${(err as Error).message}`,
+        replyTo: this.stampOf(session),
         at: Date.now(),
       };
       session.messages.push(errMsg);
       this.broadcast(session, errMsg);
+      // The input was consumed by the attempt: settle its push
+      // (error variant) and advance the pairing like a normal
+      // turn end.
+      this.settleTurnStamp(state, session, (err as Error).message);
     } finally {
       await Promise.race([turnDone, sleep(1500)]);
       // The claim was abandoned by a resync while this RPC was
@@ -1479,6 +1708,8 @@ class SessionManager {
       update.content &&
       !Array.isArray(update.content)
     ) {
+      this.maybeBindTurn(session);
+      this.fireAgentOutputHook(folder, session);
       this.maybeClaimInferredBusy(session);
       const text = update.content.type === "text" ? update.content.text ?? "" : "";
       this.appendToStream(session, id, "agent", "text", text);
@@ -1491,6 +1722,8 @@ class SessionManager {
       update.content &&
       !Array.isArray(update.content)
     ) {
+      this.maybeBindTurn(session);
+      this.fireAgentOutputHook(folder, session);
       this.maybeClaimInferredBusy(session);
       const text = update.content.type === "text" ? update.content.text ?? "" : "";
       this.appendToStream(session, id, "agent", "thought", text);
@@ -1525,6 +1758,8 @@ class SessionManager {
 
     // tool_call
     if (update.sessionUpdate === "tool_call") {
+      this.maybeBindTurn(session);
+      this.fireAgentOutputHook(folder, session);
       this.maybeClaimInferredBusy(session);
       const msg: ChatMessage = {
         id,
@@ -1542,6 +1777,7 @@ class SessionManager {
         locations: (update as { locations?: Array<{ path: string; line?: number }> })
           .locations,
         rawInput: (update as { rawInput?: unknown }).rawInput,
+        replyTo: this.stampOf(session),
         at: Date.now(),
       };
       session.messages.push(msg);
@@ -1573,6 +1809,8 @@ class SessionManager {
 
     // plan (replaces wholesale on each update, per ACP spec)
     if (update.sessionUpdate === "plan") {
+      this.maybeBindTurn(session);
+      this.fireAgentOutputHook(folder, session);
       this.maybeClaimInferredBusy(session);
       const msg: ChatMessage = {
         id,
@@ -1583,6 +1821,7 @@ class SessionManager {
           priority: e.priority as "high" | "medium" | "low" | undefined,
           status: e.status as "pending" | "in_progress" | "completed" | undefined,
         })),
+        replyTo: this.stampOf(session),
         at: Date.now(),
       };
       session.messages.push(msg);
@@ -1631,6 +1870,7 @@ class SessionManager {
         // Replayed messages are not actively streaming — they were
         // already on disk, no live cursor to draw.
         streaming: session.replaying ? false : true,
+        replyTo: this.stampOf(session),
         at: Date.now(),
       };
       session.messages.push(msg);
@@ -1738,6 +1978,138 @@ class SessionManager {
       session,
       this.controlMessage({ type: "queueDepth", depth: 0 }),
     );
+  }
+
+  // -- Turn attribution (docs/conductor.md) ---------------------------
+
+  /**
+   * Bind one queued input as the live turn's input. Only place
+   * that may consume from pendingInputs: FIFO ordering is what
+   * makes the pairing mechanical (pi-acp delivers queued
+   * prompts strictly in send order). Also maintains the chain
+   * counter — consecutive non-human turns on one session are
+   * the autonomy brake the conductor's dispatch checks.
+   */
+  private bindInput(session: SessionState, input: TurnInput): void {
+    session.liveInput = input;
+    session.turnStampOpen = true;
+    if (input.origin.kind === "human") {
+      session.chainSinceHuman = 0;
+    } else {
+      session.chainSinceHuman = (session.chainSinceHuman ?? 0) + 1;
+    }
+  }
+
+  /** Chunk-time binding: the first agent output of a turn binds
+   * the next unconsumed input if no turn is open. Covers the
+   * queued case (a turn was already in flight when the input
+   * arrived — pre-binding at send time is skipped then) and
+   * self-heals any missed settle. With no queued input (e.g.
+   * a resumed agent's orphan chunks) nothing binds and the
+   * messages carry no stamps — the honest answer.
+   */
+  private maybeBindTurn(session: SessionState): void {
+    if (session.replaying || session.turnStampOpen) return;
+    const next = session.pendingInputs?.shift();
+    if (!next) return;
+    this.bindInput(session, next);
+  }
+
+  /** The digest lane's dirty marker (docs/conductor.md — digest
+   *  pipeline): fires on every agent-output chunk, live or
+   *  replayed, and is a no-op until the orchestrator module
+   *  registers the hook. Cheap by contract — one call. */
+  private fireAgentOutputHook(
+    folder: FolderState | undefined,
+    session: SessionState,
+  ): void {
+    serverHooks?.onAgentOutput?.(folder?.path, session.id, session);
+  }
+
+  /**
+   * The `replyTo` stamp for a message created by the turn that
+   * is currently open. Undefined during replays (stamps are
+   * live-only) and for orphan chunks (no bound input).
+   */
+  private stampOf(session: SessionState): string | undefined {
+    if (session.replaying) return undefined;
+    return session.liveInput?.inputId;
+  }
+
+  /**
+   * A turn settled (its prompt RPC resolved or errored): fire
+   * the attributed settle push, then advance the pairing to the
+   * next queued input. Runs synchronously in the RPC settle
+   * path, so it wins the race against the next queued turn's
+   * first chunks (pi-acp dispatches those only after this RPC
+   * response). No queued input → the pairing closes until a
+   * new send opens one.
+   */
+  private settleTurnStamp(
+    state: FolderState,
+    session: SessionState,
+    errorText?: string,
+  ): void {
+    this.notifyTurnSettled(state, session, errorText);
+    session.turnStampOpen = false;
+    const next = session.pendingInputs?.shift();
+    if (next) this.bindInput(session, next);
+    else session.liveInput = undefined;
+  }
+
+  /** Drop all pairing bookkeeping — the transcript it referred
+   *  to is being rebuilt or the claims were abandoned. */
+  private clearInputBookkeeping(session: SessionState): void {
+    session.pendingInputs = [];
+    session.liveInput = undefined;
+    session.turnStampOpen = false;
+    session.chainSinceHuman = 0;
+  }
+
+  /**
+   * The attributed turn-completion push (docs/conductor.md —
+   * Push policy). One push per settled turn when nobody is
+   * watching the stream: the subject says WHICH message the
+   * reply answers — the dispatched topic for machine seeds,
+   * `re: <excerpt>` for human turns. Seeded inputs marked mute
+   * (quiet lanes, and workers whose result is relayed to the
+   * conductor instead) never buzz.
+   */
+  private notifyTurnSettled(
+    state: FolderState,
+    session: SessionState,
+    errorText?: string,
+  ): void {
+    const input = session.liveInput;
+    if (!input) return;
+    if (input.origin.kind === "seed" && input.origin.mute) return;
+    // A live SSE viewer is watching the turn stream — a push
+    // would be noise. Viewers are counted separately from
+    // internal watchers (relay subscribers).
+    if (this.viewerCount(session.id) > 0) return;
+    const subject = pushSubject(session, input);
+    const body = errorText
+      ? `Turn failed: ${excerptOf(errorText)}`
+      : excerptOf(lastAgentText(session.messages) ?? "The agent has replied.");
+    void sendPush({
+      title: `Voir — ${subject}`,
+      body,
+      url: sessionUrl(state.path, session.id),
+      tag: `voir:${session.id}`,
+      folder: state.path,
+      sessionId: session.id,
+    }).then((r) => {
+      if (r.disabled) {
+        if (process.env.DEBUG)
+          console.log(
+            `[push] settle push skipped (VOIR_VAPID_* not configured)`,
+          );
+      } else {
+        console.log(
+          `[push] settle push → ${r.sent} device(s) (${subject})`,
+        );
+      }
+    });
   }
 
   private handleInfoUpdate(
@@ -1858,6 +2230,10 @@ class SessionManager {
         session.inferredBusy = false;
         session.busy = false;
         session.queueDepth = 0;
+        // Their pairing bookkeeping is void too — the inputs the
+        // zombie turns would have answered are gone with them,
+        // and no settle will advance the queue.
+        this.clearInputBookkeeping(session);
         this.broadcast(session, {
           id: cryptoRandom(),
           role: "system",
@@ -2126,6 +2502,23 @@ export interface SessionState {
    * back to loading, preserving the restart heal path.
    */
   clientEpoch?: number;
+  /**
+   * Turn-attribution bookkeeping (docs/conductor.md). Every
+   * sendMessage pushes a TurnInput; the turn it starts consumes
+   * it FIFO. Live-only, cleared on replay/claim-abandon.
+   */
+  pendingInputs?: TurnInput[];
+  /** The input whose turn is currently producing messages. */
+  liveInput?: TurnInput;
+  /** True while a turn's chunks are being paired to `liveInput`. */
+  turnStampOpen?: boolean;
+  /**
+   * Consecutive non-human turns since the last human message —
+   * the autonomy brake (`VOIR_CONDUCTOR_CHAIN_MAX`). Relay seeds
+   * and other machine seeds increment it; a human turn resets
+   * it to 0.
+   */
+  chainSinceHuman?: number;
 }
 
 export interface FolderState {
@@ -2209,6 +2602,14 @@ export interface FolderState {
   preset?: string;
   presetOptions?: string[];
   supervisor?: { port: number; token?: string };
+  /**
+   * Role flag from the launcher (acp-spawn --conductor /
+   * --digest, supervisor state entries). Absent for classic
+   * agents. Gates the orchestration toolset (conductor gets
+   * dispatch/send_to_session; digest agents get set_digests)
+   * and the /c surface.
+   */
+  role?: AgentRole;
 }
 
 type SessionListener = (msg: ChatMessage) => void;
@@ -2290,6 +2691,45 @@ function latestPlan(session: SessionState): string[] {
   return [];
 }
 
+// -----------------------------------------------------------------------
+// Attributed settle-push helpers (docs/conductor.md — push policy)
+// -----------------------------------------------------------------------
+
+/** The last agent text of a transcript, for the push body. */
+function lastAgentText(messages: ChatMessage[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === "agent" && m.kind === "text" && m.text) return m.text;
+  }
+  return null;
+}
+
+/** Single-line excerpt, push-payload sized. */
+function excerptOf(text: string, len = 140): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > len ? flat.slice(0, len - 1) + "…" : flat;
+}
+
+/**
+ * The push's subject line — WHICH message this reply answers.
+ * Relay/dispatch turns carry their topic; human turns quote
+ * the message they answered (the attribution made visible
+ * outside the app). Exported for unit tests.
+ */
+export function pushSubject(session: SessionState, input: TurnInput): string {
+  if (input.origin.kind !== "human") {
+    const topic = input.origin.topic;
+    return topic ? excerptOf(topic, 60) : "conversation update";
+  }
+  for (let i = session.messages.length - 1; i >= 0; i--) {
+    const m = session.messages[i];
+    if (m.id === input.inputId && m.kind === "text") {
+      return `re: ${excerptOf(m.text ?? "", 44)}`;
+    }
+  }
+  return "reply";
+}
+
 declare global {
   // eslint-disable-next-line no-var
   // Deliberately NOT derived from BRAND_SLUG: this is the globalThis
@@ -2318,6 +2758,7 @@ export function folderSummary(state: FolderState): FolderSummary {
     preset: state.preset,
     presetOptions: state.presetOptions,
     status: state.status,
+    role: state.role,
     lastSeenAt: state.lastSeenAt,
     image: state.promptCapabilities?.image === true,
     sessions: Array.from(state.sessions.values())

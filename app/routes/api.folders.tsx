@@ -60,6 +60,7 @@ async function register(request: Request) {
     preset?: string;
     presetOptions?: string[];
     supervisor?: { port: number; token?: string };
+    role?: "conductor" | "digest";
   };
   try {
     body = await request.json();
@@ -94,6 +95,9 @@ async function register(request: Request) {
       preset: nonEmptyString(body.preset),
       presetOptions: nonEmptyStringList(body.presetOptions),
       supervisor: supervisorFromBody(body.supervisor),
+      // Role flag (acp-spawn --conductor / --digest, supervisor
+      // entries): gates the orchestration toolset and /c.
+      role: body.role === "conductor" || body.role === "digest" ? body.role : undefined,
     });
     return Response.json(
       {

@@ -5,6 +5,14 @@ export default [
   index("routes/index.tsx"),
   // /f/<path>  and  /f/<path>/s/<id>  — same component, different states.
   route("f/*", "routes/chat.tsx"),
+  // /c — the conductor surface (docs/conductor.md): a skin over
+  // the role-flagged folder (chat + fleet board), not a parallel
+  // app. Unknown folder falls through to the root view inside.
+  route("c", "routes/conductor.tsx"),
+  // The orchestration MCP server (docs/conductor.md — the
+  // orchestration toolset): fleet inventory, digests, search,
+  // dispatch. Token-gated, role-gated.
+  route("orchestrator/mcp", "routes/api.mcp-orchestrator.tsx"),
   // Static API routes
   route("api/sessions/:sessionId/stream", "routes/api.stream.tsx"),
   route("api/sessions/:sessionId/meta", "routes/api.session-meta.tsx"),
@@ -62,4 +70,9 @@ export default [
   }),
   // HA state proxy for inline `ha:` chips (docs/rich-content.md).
   route("api/ha/state/:entity", "routes/api.ha.state.tsx"),
+  // Conductor mode (docs/conductor.md): the fleet board's poll
+  // + freeze/autopilot toggles, and the `voir:s:<id>` chip
+  // resolver.
+  route("api/orchestration", "routes/api.orchestration.tsx"),
+  route("api/session-chip/:id", "routes/api.session-chip.tsx"),
 ] satisfies RouteConfig;

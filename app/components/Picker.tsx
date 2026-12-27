@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { ActivityRow } from "~/lib/chat-types";
+import type { ActivityRow, ConductorLink } from "~/lib/chat-types";
 import { folderUrl } from "~/lib/urls";
-
-/** The conductor, when a role-flagged agent is registered (/api/nav). */
-type NavConductor = { path: string; agent: string };
 
 /** One folder in the navigation index (/api/nav). */
 type NavFolder = {
@@ -21,6 +18,7 @@ import type { SearchHit, SearchSessionResult } from "~/lib/search.server";
 import { shortPath } from "~/lib/format";
 import { sessionUrl } from "~/lib/urls";
 import { WorkingOnSection } from "./ActiveSessions";
+import { ConductorRow } from "./chat/ConductorRow";
 
 /**
  * The hamburger menu panel — a full-screen overlay above the
@@ -58,15 +56,15 @@ export function Picker({
   // sheet opens: it is navigation data, and chat page loads must not pay
   // for it (the whole point of the sheet is that it is not on the hot path).
   const [nav, setNav] = useState<NavFolder[] | null>(null);
-  const [conductor, setConductor] = useState<NavConductor | null>(null);
+  const [conductor, setConductor] = useState<ConductorLink>({ running: false });
   useEffect(() => {
     let alive = true;
     fetch("/api/nav")
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((d: { folders: NavFolder[]; conductor?: NavConductor | null }) => {
+      .then((d: { folders: NavFolder[]; conductor?: ConductorLink }) => {
         if (!alive) return;
         setNav(d.folders);
-        setConductor(d.conductor ?? null);
+        setConductor(d.conductor ?? { running: false });
       })
       .catch(() => {
         if (alive) setNav([]);
@@ -129,24 +127,9 @@ export function Picker({
         </div>
         {results === null ? (
           <div className="scrollbar-hide flex-1 overflow-y-auto pb-6">
-            {conductor && (
-              <a
-                href="/c"
-                onClick={onClose}
-                data-testid="picker-conductor"
-                className="flex items-baseline gap-2 border-b border-neutral-800 px-4 py-3 active:bg-neutral-900"
-              >
-                <span className="shrink-0 font-mono text-[10px] uppercase tracking-widest text-emerald-400">
-                  conductor
-                </span>
-                <span className="min-w-0 flex-1 truncate text-[13px] text-neutral-100">
-                  Everything, in one chat
-                </span>
-                <span className="shrink-0 font-mono text-[10px] text-neutral-600">
-                  {conductor.agent}
-                </span>
-              </a>
-            )}
+            <div className="border-b border-neutral-800">
+              <ConductorRow info={conductor} onPick={onClose} variant="menu" />
+            </div>
             <WorkingOnSection
               rows={active}
               onPick={onClose}

@@ -463,6 +463,18 @@ export interface FleetRow {
 }
 
 /**
+ * The conductor's entry-point state (docs/conductor.md) — what the
+ * ☰ menu, the home view and the session lists render so /c is one
+ * tap from anywhere. `running: false` means no role-flagged agent
+ * is registered: the row stays (dimmed) and leads to the setup
+ * card, because hiding it made the feature invisible to anyone
+ * who had not set it up yet.
+ */
+export type ConductorLink =
+  | { running: false }
+  | { running: true; path: string; agent?: string };
+
+/**
  * The conductor agent's orchestration state for one flagged
  * folder. `frozen` halts new dispatches server-side; `autopilot`
  * off makes dispatch propose instead of act.

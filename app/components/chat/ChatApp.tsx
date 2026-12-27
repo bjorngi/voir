@@ -12,6 +12,7 @@ import { postSessionStatus, useSessionStatus } from "~/lib/hooks";
 import type {
   ActivityRow,
   ConductorInfo,
+  ConductorLink,
   FleetRow,
   FolderSummary,
   SessionStatus,
@@ -28,6 +29,7 @@ import { ChangesView } from "~/components/ChangesView";
 import { FileExplorer } from "~/components/FileExplorer";
 import { InfoView } from "~/components/InfoView";
 import { ChatView } from "./ChatView";
+import { ConductorRow } from "./ConductorRow";
 import { FleetBoard } from "./FleetBoard";
 import { ShowBarButton, TopBar, type ChangesBadge } from "./TopBar";
 import type { ConnState } from "./ChatView";
@@ -356,7 +358,7 @@ function FoldersView({
   // "where is the ball" answer.
   return (
     <div className="scrollbar-hide h-full overflow-y-auto">
-      {data.conductor && <ConductorRow info={data.conductor} onPick={onPick} />}
+      <ConductorRow info={data.conductor} onPick={onPick} />
       <WorkingOnSection
         rows={activeRows}
         onUnstar={onUnstar}
@@ -376,40 +378,6 @@ function FoldersView({
   );
 }
 
-/**
- * The conductor entry (docs/conductor.md): one row above the
- * shortlist when a role-flagged agent is registered. The conductor
- * is a single long-lived chat, so it is not a "Working on" row —
- * it is a destination.
- */
-function ConductorRow({
-  info,
-  onPick,
-}: {
-  info: { folder: string; agentName?: string };
-  onPick: () => void;
-}) {
-  return (
-    <section aria-label="Conductor" className="border-b border-neutral-800">
-      <a
-        href="/c"
-        onClick={onPick}
-        data-testid="conductor-link"
-        className="flex items-baseline gap-2 px-4 py-3 active:bg-neutral-900"
-      >
-        <span className="font-mono text-[11px] uppercase tracking-widest text-emerald-400">
-          conductor
-        </span>
-        <span className="min-w-0 flex-1 truncate text-sm text-neutral-100">
-          Everything, in one chat
-        </span>
-        <span className="shrink-0 font-mono text-[10px] text-neutral-600">
-          {info.agentName ?? "default"}
-        </span>
-      </a>
-    </section>
-  );
-}
 
 function SessionsView({
   data,
@@ -418,7 +386,7 @@ function SessionsView({
 }: {
   data: Extract<ChatLoaderData, { k: "sessions" }>;
   /** The /c destination, pinned above the list (docs/conductor.md). */
-  conductor: { folder: string; agentName?: string } | null;
+  conductor: ConductorLink;
   onPick: () => void;
 }) {
   // Status overrides from the archive buttons: applied over the
@@ -468,11 +436,9 @@ function SessionsView({
 
   return (
     <ul className="scrollbar-hide h-full overflow-y-auto">
-      {conductor && (
-        <li>
-          <ConductorRow info={conductor} onPick={onPick} />
-        </li>
-      )}
+      <li>
+        <ConductorRow info={conductor} onPick={onPick} />
+      </li>
       <li>
         <NewSessionAction folder={data.folder.path} />
       </li>

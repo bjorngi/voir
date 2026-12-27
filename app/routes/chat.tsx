@@ -21,6 +21,7 @@ import {
 import { readUploadBytes, getUpload } from "~/lib/uploads.server";
 import { getShare, type ShareManifest } from "~/lib/share.server";
 import type {
+  ConductorLink,
   ContentBlock,
   FolderSummary,
 } from "~/lib/chat-types";
@@ -437,11 +438,11 @@ export async function action({ params, request }: Route.ActionArgs) {
  * role-flagged agent is registered. Module-level so the sessions
  * variant and the fresh-session fallback share one shape.
  */
-function conductorLink() {
+function conductorLink(): ConductorLink {
   const state = primaryConductor();
   return state
-    ? { folder: state.path, agentName: state.agentName }
-    : null;
+    ? { running: true, path: state.path, agent: state.agentName ?? "default" }
+    : { running: false };
 }
 
 /** Timer helper for the loader's bounded session/list wait. */

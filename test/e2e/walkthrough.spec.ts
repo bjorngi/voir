@@ -505,10 +505,10 @@ test("conductor — three entry points, the fleet board and chips render", async
   // Entry point 2: the hamburger menu, above "Working on" — the
   // one destination that is available from every view.
   await page.getByRole("button", { name: "Menu", exact: true }).click();
-  await expect(page.getByTestId("picker-conductor")).toBeVisible();
+  await expect(page.getByTestId("menu-conductor")).toBeVisible();
   // The same button closes it (no close affordance inside the panel).
   await page.getByRole("button", { name: "Close menu", exact: true }).click();
-  await expect(page.getByTestId("picker-conductor")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Menu", exact: true })).toBeVisible();
 
   // Entry point 3: the row pinned on top of every folder's session
   // list (the view a phone lands on after tapping a folder).

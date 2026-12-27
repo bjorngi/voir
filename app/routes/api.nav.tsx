@@ -91,11 +91,16 @@ export async function loader() {
 
   // The conductor (docs/conductor.md) is a destination, not a folder to
   // browse: the picker lists it above everything, one tap from anywhere.
-  // Null when no role-flagged agent is registered.
+  // Always present — `running: false` (no role-flagged agent) renders the
+  // dimmed setup row instead of hiding the feature.
   const conductorState = primaryConductor();
   const conductor = conductorState
-    ? { path: conductorState.path, agent: conductorState.agentName ?? "default" }
-    : null;
+    ? {
+        running: true as const,
+        path: conductorState.path,
+        agent: conductorState.agentName ?? "default",
+      }
+    : { running: false as const };
 
   return Response.json({ folders: tree, conductor });
 }

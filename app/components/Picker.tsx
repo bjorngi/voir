@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import type { ActivityRow } from "~/lib/chat-types";
 import { folderUrl } from "~/lib/urls";
 
+/** The conductor, when a role-flagged agent is registered (/api/nav). */
+type NavConductor = { path: string; agent: string };
+
 /** One folder in the navigation index (/api/nav). */
 type NavFolder = {
   path: string;
@@ -55,12 +58,15 @@ export function Picker({
   // sheet opens: it is navigation data, and chat page loads must not pay
   // for it (the whole point of the sheet is that it is not on the hot path).
   const [nav, setNav] = useState<NavFolder[] | null>(null);
+  const [conductor, setConductor] = useState<NavConductor | null>(null);
   useEffect(() => {
     let alive = true;
     fetch("/api/nav")
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((d: { folders: NavFolder[] }) => {
-        if (alive) setNav(d.folders);
+      .then((d: { folders: NavFolder[]; conductor?: NavConductor | null }) => {
+        if (!alive) return;
+        setNav(d.folders);
+        setConductor(d.conductor ?? null);
       })
       .catch(() => {
         if (alive) setNav([]);
@@ -123,6 +129,24 @@ export function Picker({
         </div>
         {results === null ? (
           <div className="scrollbar-hide flex-1 overflow-y-auto pb-6">
+            {conductor && (
+              <a
+                href="/c"
+                onClick={onClose}
+                data-testid="picker-conductor"
+                className="flex items-baseline gap-2 border-b border-neutral-800 px-4 py-3 active:bg-neutral-900"
+              >
+                <span className="shrink-0 font-mono text-[10px] uppercase tracking-widest text-emerald-400">
+                  conductor
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[13px] text-neutral-100">
+                  Everything, in one chat
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-neutral-600">
+                  {conductor.agent}
+                </span>
+              </a>
+            )}
             <WorkingOnSection
               rows={active}
               onPick={onClose}

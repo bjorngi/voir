@@ -421,7 +421,11 @@ Everything below is in the tree; phase 5 (roads) is not.
 groups of a live turn (`Message.tsx`, computed in `ChatView.tsx`);
 `/c` (`routes/conductor.tsx`) = the classic chat payload + a `board`
 prop that mounts `FleetBoard` (rows, freeze, autopilot) above the same
-`ChatView`; `GET/POST /api/orchestration`; a Conductor row on home;
+`ChatView`; `GET/POST /api/orchestration`; three tap targets for a
+phone with no address bar — the ☰ menu (from every view), the home
+row above "Working on", and the same row pinned on top of each
+folder's session list (`/api/nav` and the sessions loader both carry
+a `conductor` field);
 `bin/dev.mjs` spawns a third mock (`mock-conductor`, `MOCK_VARIANT=c`)
 so the whole surface is exercisable without an agent binary.
 

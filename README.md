@@ -323,8 +323,11 @@ voir-supervisor add ~/conductor --preset pi-fenced --role conductor
 ```
 
 Then set `VOIR_ORCHESTRATOR_TOKEN` in the repo `.env` (the
-orchestration MCP server fails closed without it) and open **`/c`** —
-or tap the Conductor row on the home view.
+orchestration MCP server fails closed without it) and open **`/c`**.
+On a phone there is no address bar, so it is also reachable by
+tapping: **☰ → conductor** (from any view), the conductor row at the
+top of the home view, and the same row pinned above every folder's
+session list.
 
 What you get there:
 

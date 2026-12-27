@@ -174,12 +174,9 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   const active = await activeSnapshot();
 
   // The conductor link (docs/conductor.md): when a role-flagged
-  // agent is registered, /c is one tap from home — a phone can't
-  // type a URL.
-  const conductorState = primaryConductor();
-  const conductor = conductorState
-    ? { folder: conductorState.path, agentName: conductorState.agentName }
-    : null;
+  // agent is registered, /c is one tap from home and from every
+  // session list — a phone has no address bar.
+  const conductor = conductorLink();
 
   if (p.k === "folders") {
     return {
@@ -206,7 +203,15 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   }
 
   if (p.k === "sessions") {
-    return { k: "sessions" as const, folders: grouped, folder, sessions: folder.sessions };
+    return {
+      k: "sessions" as const,
+      folders: grouped,
+      folder,
+      sessions: folder.sessions,
+      // The conductor rides on top of every session list (it is a
+      // destination, not a folder to browse) — docs/conductor.md.
+      conductor,
+    };
   }
 
   if (p.k === "changes") {
@@ -347,6 +352,7 @@ async function redirectToFreshOrSessions(
       folders,
       folder: knownFolder,
       sessions: knownFolder.sessions,
+      conductor: conductorLink(),
     };
   }
 }
@@ -424,6 +430,18 @@ export async function action({ params, request }: Route.ActionArgs) {
     return { ok: true };
   }
   return { error: "Not found" };
+}
+
+/**
+ * The conductor link payload (docs/conductor.md): null unless a
+ * role-flagged agent is registered. Module-level so the sessions
+ * variant and the fresh-session fallback share one shape.
+ */
+function conductorLink() {
+  const state = primaryConductor();
+  return state
+    ? { folder: state.path, agentName: state.agentName }
+    : null;
 }
 
 /** Timer helper for the loader's bounded session/list wait. */

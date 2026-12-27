@@ -1,4 +1,5 @@
 import { sessionManager } from "~/lib/sessions.server";
+import { primaryConductor } from "~/lib/orchestrator.server";
 import { sessionStatusStore } from "~/lib/session-status.server";
 import { withSpan } from "~/lib/otel.server";
 
@@ -88,5 +89,13 @@ export async function loader() {
     () => {},
   );
 
-  return Response.json({ folders: tree });
+  // The conductor (docs/conductor.md) is a destination, not a folder to
+  // browse: the picker lists it above everything, one tap from anywhere.
+  // Null when no role-flagged agent is registered.
+  const conductorState = primaryConductor();
+  const conductor = conductorState
+    ? { path: conductorState.path, agent: conductorState.agentName ?? "default" }
+    : null;
+
+  return Response.json({ folders: tree, conductor });
 }

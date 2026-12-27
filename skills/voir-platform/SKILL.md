@@ -142,6 +142,10 @@ re-call the same tool with `confirm: true` once they approve. On
 `frozen`, new dispatches are halted — running work continues; say so
 and stop proposing.
 
+**Where the user finds it**: no address bar on a phone — `/c` is one
+tap from the ☰ menu, the home row, and the row pinned above every
+folder's session list.
+
 **Referencing sessions in prose**: backtick `voir:s:<sessionId>` and
 voir renders a live chip (title + working/waiting dot, tap opens the
 chat). Use it whenever you mention a session you dispatched to.

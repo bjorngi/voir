@@ -263,7 +263,11 @@ export function ChatApp({
           />
         )}
         {data.k === "sessions" && (
-          <SessionsView data={data} onPick={() => setPickerOpen(false)} />
+          <SessionsView
+            data={data}
+            conductor={data.conductor}
+            onPick={() => setPickerOpen(false)}
+          />
         )}
         {data.k === "chat" && conductor && (
           // /c (docs/conductor.md): the fleet board rides above the
@@ -409,9 +413,12 @@ function ConductorRow({
 
 function SessionsView({
   data,
+  conductor,
   onPick,
 }: {
   data: Extract<ChatLoaderData, { k: "sessions" }>;
+  /** The /c destination, pinned above the list (docs/conductor.md). */
+  conductor: { folder: string; agentName?: string } | null;
   onPick: () => void;
 }) {
   // Status overrides from the archive buttons: applied over the
@@ -461,6 +468,11 @@ function SessionsView({
 
   return (
     <ul className="scrollbar-hide h-full overflow-y-auto">
+      {conductor && (
+        <li>
+          <ConductorRow info={conductor} onPick={onPick} />
+        </li>
+      )}
       <li>
         <NewSessionAction folder={data.folder.path} />
       </li>

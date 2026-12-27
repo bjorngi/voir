@@ -491,16 +491,31 @@ test("navigate — back to folders from a chat", async ({ page }) => {
  * plus the fleet board. Reached from the home row, because a phone
  * cannot type a URL.
  */
-test("conductor — home row opens /c, the fleet board and chips render", async ({
+test("conductor — three entry points, the fleet board and chips render", async ({
   page,
 }) => {
   await gotoHome(page);
 
-  // The entry point: one row above the shortlist, only when a
-  // conductor-role agent is registered.
+  // Entry point 1: the row above the shortlist, only when a
+  // conductor-role agent is registered. (A phone has no address
+  // bar, so /c has to be reachable by tapping.)
   const row = page.getByTestId("conductor-link");
   await expect(row).toBeVisible();
-  await row.click();
+
+  // Entry point 2: the hamburger menu, above "Working on" — the
+  // one destination that is available from every view.
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await expect(page.getByTestId("picker-conductor")).toBeVisible();
+  // The same button closes it (no close affordance inside the panel).
+  await page.getByRole("button", { name: "Close menu", exact: true }).click();
+  await expect(page.getByTestId("picker-conductor")).toHaveCount(0);
+
+  // Entry point 3: the row pinned on top of every folder's session
+  // list (the view a phone lands on after tapping a folder).
+  await page.getByRole("link", { name: SHORT_A, exact: true }).click();
+  await page.waitForLoadState("networkidle");
+  await expect(page.getByTestId("conductor-link")).toBeVisible();
+  await page.getByTestId("conductor-link").click();
   await page.waitForLoadState("networkidle");
 
   // The board: the conductor switch strip with both toggles.

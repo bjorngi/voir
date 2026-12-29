@@ -152,6 +152,14 @@ export type ChatMessage =
        * (see composer-payload.ts / uploads.server.ts).
        */
       images?: ImageRef[];
+      /**
+       * Staged-but-not-acked (docs/offline.md — the outbox):
+       * true on the client's optimistic copy of an outbox entry
+       * while it awaits a verified server ack. Server-truth
+       * messages never carry it (the ack + the SSE message with
+       * the same id converge the optimistic copy away).
+       */
+      pending?: boolean;
       at: number;
     }
   | {

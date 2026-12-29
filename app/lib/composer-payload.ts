@@ -45,6 +45,14 @@ export interface ComposerPayload {
   /** How the turn arrives: spoken (dictated / walk mode) or typed.
    *  See the medium directive below. */
   medium?: Medium;
+  /**
+   * The client message id (docs/offline.md — idempotency). Generated
+   * at compose time by the sender, it becomes the user message's id
+   * server-side and its `[voir: <id>]` marker rides the prompt, so
+   * a retried send (lost ack, voir restart, replay) dedupes from
+   * the one mechanism every replay path reads: the transcript.
+   */
+  clientId?: string;
 }
 
 /**
@@ -101,7 +109,7 @@ export function stripMediumMarker(text: string): string {
  */
 export function parseComposerPayload(
   raw: FormDataEntryValue | null,
-): { blocks: ContentBlock[]; imageIds: string[]; medium: Medium } | null {
+): { blocks: ContentBlock[]; imageIds: string[]; medium: Medium; clientId?: string } | null {
   if (typeof raw !== "string" || !raw) {
     return { blocks: [], imageIds: [], medium: "text" };
   }
@@ -155,7 +163,16 @@ export function parseComposerPayload(
       if (!imageIds.includes(id)) imageIds.push(id);
     }
   }
-  return { blocks, imageIds, medium };
+  // The client message id (docs/offline.md): any 8–64-char url-safe
+  // token the sender generated. Absent is legal — machine seeds and
+  // legacy callers have one mechanism less than they need. No
+  // id, no marker; idempotency is opt-in per send.
+  const rawClientId = (parsed as { clientId?: unknown }).clientId;
+  const clientId =
+    typeof rawClientId === "string" && /^[0-9A-Za-z_-]{8,64}$/.test(rawClientId)
+      ? rawClientId
+      : undefined;
+  return { blocks, imageIds, medium, clientId };
 }
 
 const ID_RE = new RegExp(`^${ID}$`, "i");

@@ -24,7 +24,13 @@ export async function action({ params, request }: Route.ActionArgs) {
   if (request.method !== "POST") {
     return Response.json({ error: "Method not allowed" }, { status: 405 });
   }
-  let body: { folder?: string; kind?: string; value?: string; text?: string };
+  let body: {
+    folder?: string;
+    kind?: string;
+    value?: string;
+    text?: string;
+    clientId?: string;
+  };
   try {
     body = await request.json();
   } catch {
@@ -69,11 +75,20 @@ export async function action({ params, request }: Route.ActionArgs) {
       }
       // Fire-and-forget like the composer: runPrompt drives the
       // busy/settle broadcasts; the caller (the service worker's
-      // inline reply) just needs the turn accepted.
-      sessionManager.sendMessage(folder, sessionId, [
-        { type: "text", text },
-      ]);
-      return Response.json({ ok: true });
+      // inline reply) just needs the turn accepted. The clientId
+      // (docs/offline.md) is the send's replay-safe identity — the
+      // SW passes it so a staged-then-flushed reply dedupes.
+      const clientId =
+        typeof body.clientId === "string" && /^[0-9A-Za-z_-]{8,64}$/.test(body.clientId)
+          ? body.clientId
+          : undefined;
+      const result = await sessionManager.sendMessage(
+        folder,
+        sessionId,
+        [{ type: "text", text }],
+        clientId ? { clientId } : undefined,
+      );
+      return Response.json({ ok: true, ...result });
     }
     if (body.kind === "cancel") {
       sessionManager.cancel(folder, sessionId);

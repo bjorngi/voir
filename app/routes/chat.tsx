@@ -393,7 +393,7 @@ export async function action({ params, request }: Route.ActionArgs) {
     // composer-payload.ts for the marker convention).
     const parsed = parseComposerPayload(form.get("payload"));
     if (!parsed) return { error: "Invalid payload" };
-    const { blocks, imageIds, medium } = parsed;
+    const { blocks, imageIds, medium, clientId } = parsed;
     if (blocks.length === 0 && imageIds.length === 0) {
       return { error: "Empty" };
     }
@@ -427,8 +427,23 @@ export async function action({ params, request }: Route.ActionArgs) {
         );
       }
     }
-    void sessionManager.sendMessage(p.folder, p.sessionId, blocks);
-    return { ok: true };
+    // Awaits only the accept bookkeeping (idempotency + transcript
+    // push), never the turn — runPrompt stays fire-and-forget. The
+    // {ok, id, duplicate} ack is the outbox's "sent to voir" signal
+    // (docs/offline.md — verified by ack, never by optimism).
+    const result = await sessionManager.sendMessage(
+      p.folder,
+      p.sessionId,
+      blocks,
+      clientId ? { clientId } : undefined,
+    );
+    // Outbox sends ask for a plain JSON ack (the flush loop is a raw
+    // fetch the react-router data layer doesn't decode); everything
+    // else keeps the legacy object return the fetcher path expects.
+    if (form.get("clientSend") === "1") {
+      return Response.json({ ok: true, ...result });
+    }
+    return { ok: true, ...result };
   }
   return { error: "Not found" };
 }

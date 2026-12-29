@@ -682,6 +682,9 @@ class SessionManager {
     // snapshot the fully-replayed transcript.
     session.messages = [];
     session.replaying = true;
+    // The idempotency set is transcript-derived (docs/offline.md);
+    // the replayed user messages re-seed it via the replay bridge.
+    session.seenClientIds = undefined;
     // The stub (if any) is about to be replaced by the replayed
     // transcript — from here on voir makes live claims again.
     session.stub = false;
@@ -1190,11 +1193,32 @@ class SessionManager {
     folder: string,
     sessionId: string,
     content: ContentBlock[],
-    opts?: { origin?: InputOrigin },
-  ): Promise<void> {
+    opts?: { origin?: InputOrigin; clientId?: string },
+  ): Promise<{ id: string; duplicate: boolean }> {
     const state = this.sessionAgent(folder, sessionId);
     const session = state?.sessions.get(sessionId);
     if (!state || !session) throw new Error("Unknown folder/session");
+
+    // Idempotency (docs/offline.md): a retried send dedupes by its
+    // client message id — from the live transcript OR (after a voir
+    // restart) from the replayed one, where the replay bridge
+    // restores the id from the `[voir: <id>]` marker the first
+    // accept persisted into pi's transcript. One mechanism, both
+    // worlds — online double-submits included.
+    if (opts?.clientId) {
+      const seen = this.seenClientIdsOf(session);
+      if (seen.has(opts.clientId)) {
+        return { id: opts.clientId, duplicate: true };
+      }
+      seen.add(opts.clientId);
+    }
+    const clientId = opts?.clientId;
+    // The marker rides the prompt so the idempotency id survives
+    // any replay pi-acp performs (it persists the turn text
+    // as-is; the projection below strips it from the display).
+    const sendBlocks: ContentBlock[] = clientId
+      ? [{ type: "text", text: voirMarker(clientId) }, ...content]
+      : content;
 
     // Prompting is working on it (docs/session-status.md): the
     // shortlist maintains itself. Prompting an archived session
@@ -1213,9 +1237,8 @@ class SessionManager {
       .filter(Boolean)
       .join("\n");
     const { text: displayText, images } = projectImageTurn(rawText);
-
     const userMsg: ChatMessage = {
-      id: cryptoRandom(),
+      id: clientId ?? cryptoRandom(),
       role: "user",
       kind: "text",
       text: displayText,
@@ -1230,8 +1253,7 @@ class SessionManager {
     // Human sends carry a full dispatch budget; relay seeds carry
     // their grant; other seeds carry none.
     const origin = opts?.origin ?? { kind: "human" as const };
-    const input: TurnInput = { inputId: userMsg.id, origin, spent: 0 };
-    (session.pendingInputs ??= []).push(input);
+    const input: TurnInput = { inputId: userMsg.id, origin, spent: 0 };    (session.pendingInputs ??= []).push(input);
     // Pre-bind when the session is idle: the next chunks this
     // agent produces belong to this input. (The busy path binds
     // at chunk time / turn advance — see bindInput.)
@@ -1269,7 +1291,8 @@ class SessionManager {
         at: Date.now(),
       });
     }
-    void this.runPrompt(state, session, content, claimEpoch);
+    void this.runPrompt(state, session, sendBlocks, claimEpoch);
+    return { id: userMsg.id, duplicate: false };
   }
 
   /**
@@ -1752,6 +1775,16 @@ class SessionManager {
         images: images.length > 0 ? images : undefined,
         at: Date.now(),
       });
+      // Replay bridge (docs/offline.md — idempotency): the marker
+      // pi persisted with the turn restores the client message id,
+      // so a retried send dedupes against the REPLAYED transcript —
+      // not just against a restart-surviving in-memory one. The
+      // projection above already stripped the marker from display.
+      const replayClientId = voirMarkerId(text);
+      if (replayClientId) {
+        session.messages[session.messages.length - 1].id = replayClientId;
+        this.seenClientIdsOf(session).add(replayClientId);
+      }
       this.broadcast(session, session.messages[session.messages.length - 1]);
       return;
     }
@@ -2066,6 +2099,20 @@ class SessionManager {
     session.chainSinceHuman = 0;
   }
 
+  /**
+   * The idempotency set (docs/offline.md), lazily seeded from the
+   * in-memory transcript's user-message ids. One O(n) scan per
+   * session per boot; maintained on push and replay afterwards.
+   */
+  private seenClientIdsOf(session: SessionState): Set<string> {
+    if (!session.seenClientIds) {
+      session.seenClientIds = new Set();
+      for (const m of session.messages) {
+        if (m.role === "user") session.seenClientIds.add(m.id);
+      }
+    }
+    return session.seenClientIds;
+  }
   /**
    * The attributed turn-completion push (docs/conductor.md —
    * Push policy). One push per settled turn when nobody is
@@ -2449,6 +2496,15 @@ export interface SessionState {
    */
   claimEpoch?: number;
   /**
+   * The idempotency set (docs/offline.md): client message ids this
+   * session has accepted. Lazily seeded from the in-memory
+   * transcript; the replay bridge adds ids restored from markers;
+   * cleared by loadSession when the transcript is replaced (the
+   * replayed transcript re-seeds it). Not durable state — the
+   * durable truth is the marker in the agent transcript.
+   */
+  seenClientIds?: Set<string>;
+  /**
    * True when `busy` was claimed from transcript evidence rather
    * than owned by a runPrompt call: live (non-replay) agent
    * activity arrived while no prompt RPC was in flight, which
@@ -2677,8 +2733,53 @@ function projectImageTurn(text: string): {
   // the agent reads it; stripping it here means neither the live
   // message nor a replayed one ever shows it to a human. Both call
   // sites (sendMessage and the session/load replay) go through this
-  // function, so there is one place to keep correct.
-  return rewriteImageMarkers(stripMediumMarker(text), (id) => resolveUploads([id])[0]);
+  // function, so there is one place to keep correct. The voir id
+  // marker (docs/offline.md) rides the same way for the same reason:
+  // durable agent truth, invisible to humans.
+  return rewriteImageMarkers(stripVoirMarker(stripMediumMarker(text)), (id) => resolveUploads([id])[0]);
+}
+
+// ── Voir id marker (docs/offline.md — idempotency) ─────────────────────
+
+/**
+ * The wire marker that carries a client message id through the
+ * agent's transcript: `[voir: <id>]`. Same convention as the image
+ * markers (`[Image: <id>]`, composer-payload.ts) — a bracket token
+ * matchable anywhere in a line, durable in the persisted turn text
+ * (pi persists the prompt as-is), invisible after projection.
+ */
+export function voirMarker(clientId: string): string {
+  return `[voir: ${clientId}]`;
+}
+
+export const VOIR_ID_MARKER_RE = /\[voir: ([0-9A-Za-z_-]{8,64})\]/g;
+
+/**
+ * Extract the client message id a user-turn text carries (null when
+ * none). Used by the replay bridge to restore message identity from
+ * a `session/load` transcript.
+ */
+export function voirMarkerId(text: string): string | null {
+  VOIR_ID_MARKER_RE.lastIndex = 0;
+  const m = VOIR_ID_MARKER_RE.exec(text);
+  return m ? m[1] : null;
+}
+
+/**
+ * Drop the marker token from display text. One-pass realities:
+ * a marker-only line (the live-send shape — the marker rides its
+ * own content block) vanishes with its newline; an inline marker
+ * (replay paths that join the turn's text blocks with spaces)
+ * leaves the surrounding text intact.
+ * Exported for unit tests.
+ */
+export function stripVoirMarker(text: string): string {
+  return text
+    .replace(/^[ \t]*\[voir: [0-9A-Za-z_-]{8,64}\][ \t]*\n?/gm, "")
+    .replace(
+      / ?\[voir: [0-9A-Za-z_-]{8,64}\][ \t]*/g,
+      (m) => (m.startsWith(" ") ? " " : ""),
+    );
 }
 
 function latestPlan(session: SessionState): string[] {

@@ -8,9 +8,18 @@ import type {
   InputOrigin,
 } from "./chat-types";
 import { sessionUrl as fleetUrl } from "./urls";
-import { sessionManager, setServerHooks, type FolderState, type TurnInput } from "./sessions.server";
+import { sessionManager, setServerHooks, type FolderState, type TurnInput, type SessionState } from "./sessions.server";
 import { activityOf } from "./sessions.server";
 import { markDigestDirty, backfillDigests, digestFolder } from "./digests.server";
+import {
+  lifecycleStore,
+  lifecycleSet,
+  lifecycleTransition,
+  isCronSession,
+  ownerActionReason,
+  type LifecycleEvidence,
+} from "./digests.server";
+import { parseAskUserInput } from "./ask-user";
 
 /**
  * The orchestrator core (docs/conductor.md): the dispatch
@@ -279,6 +288,77 @@ function dropFolderEntries(path: string): void {
 
 // ── fleet board rows ────────────────────────────────────────────────
 
+/** Explicitly naming the human as what the turn is waiting for —
+ *  the conservative statement signal (a match anywhere in the
+ *  worker's final message). Case-insensitive, name-flexible. */
+const NEEDS_YOU =
+  /\b(?:needs?|waiting (?:on|for)|blocked (?:on|by)) (?:Bjørn|you|the user|your)\b/i;
+
+/** The sentence containing `m` — what the worker needs, as a
+ *  one-line display string. */
+function sentenceAround(text: string, m: RegExpExecArray): string {
+  const start = Math.max(text.lastIndexOf(".", m.index), text.lastIndexOf("\n", m.index)) + 1;
+  let end = -1;
+  for (const stop of [".", "!", "?", "\n"]) {
+    const i = text.indexOf(stop, m.index + m[0].length);
+    if (i !== -1 && (end === -1 || i < end)) end = i;
+  }
+  return clip(text.slice(start, end === -1 ? text.length : end), 140);
+}
+
+/**
+ * Blocked-on-user — the distinct state `waiting` deliberately
+ * doesn't encode (docs/conductor.md): the session needs a word
+ * from the human, not just idle-waiting. Two real signals, both
+ * PURE derivations from the transcript (no stored state, so a
+ * human turn on the session clears it on the next poll):
+ *
+ *   1. A pending ask_user — a tool call awaiting a human answer
+ *      (machine relays `[from: …]` are not answers).
+ *   2. The worker's final message explicitly naming the user as
+ *      what it's waiting for ("I need Bjørn to …").
+ *
+ * Walked backward from the transcript tail: the first human
+ * message ends the search (everything before it is history);
+ * the first ask_user before that is the pending question.
+ */
+export function blockedOnUserOf(
+  session: SessionState,
+): { what: string; at: number } | undefined {
+  const msgs = session.messages;
+  let lastAgentText: string | null = null;
+  let lastAgentAt = 0;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.role === "user" && m.kind === "text") {
+      // Machine-seeded turns ([from: …] relays, inbox seeds) are
+      // not the human's answer — same rule as the client card.
+      if (!(m.text ?? "").startsWith("[from:")) break; // older = answered history
+      continue; // a relay — keep walking to the real tail
+    }
+    if (m.role === "agent" && m.kind === "tool" && m.title === "ask_user") {
+      // Newer than every human message → still pending.
+      const questions = parseAskUserInput(m.rawInput);
+      const first = questions?.[0]?.question;
+      return {
+        what: first ? `answer the question: ${clip(first, 120)}` : "answer its question",
+        at: m.at,
+      };
+    }
+    if (m.role === "agent" && m.kind === "text" && lastAgentText === null) {
+      lastAgentText = m.text ?? "";
+      lastAgentAt = m.at;
+    }
+  }
+  // No pending question: the worker's newest agent text (by
+  // construction nothing human followed it) may name the user.
+  if (lastAgentText) {
+    const m = NEEDS_YOU.exec(lastAgentText);
+    if (m) return { what: sentenceAround(lastAgentText, m), at: lastAgentAt };
+  }
+  return undefined;
+}
+
 /**
  * The fleet: every owned entry resolved to a live row. Entries
  * whose session isn't held right now (restart, never re-opened)
@@ -287,10 +367,17 @@ function dropFolderEntries(path: string): void {
  */
 export function fleetRows(): FleetRow[] {
   const rows: FleetRow[] = [];
+  const life = new Map(
+    lifecycleStore.all().map((e) => [`${e.folder}\u0000${e.sessionId}`, e]),
+  );
   for (const e of listEntries()) {
     const found = sessionManager.lookupSession(e.workerFolder, e.sessionId);
     if (!found) continue;
     const a = activityOf(found.state, found.session);
+    // Archived sessions fold out of the list (the owner's tap;
+    // transcript + search stay intact). The rows never lie.
+    const l = life.get(`${e.workerFolder}\u0000${e.sessionId}`);
+    if (l && l.state === "archived") continue;
     rows.push({
       sessionId: e.sessionId,
       folder: e.workerFolder,
@@ -300,9 +387,35 @@ export function fleetRows(): FleetRow[] {
       queued: a.queued,
       lastActivityAt: a.lastActivityAt,
       relays: e.relays,
+      blockedOnUser: blockedOnUserOf(found.session),
+      lifecycle: l
+        ? {
+            state: l.state,
+            at: l.at,
+            reason: l.reason,
+            evidence: l.evidence,
+          }
+        : undefined,
     });
   }
-  rows.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+  // Blocked rows first — they're the ones asking for a human. Then
+  // the lifecycle order (active > waiting > ready > parked — the
+  // list reads top-down as "what needs doing"), recency inside.
+  const LIFE_RANK: Record<string, number> = {
+    active: 0,
+    waiting: 1,
+    ready: 2,
+    parked: 3,
+    archived: 4,
+  };
+  rows.sort((a, b) => {
+    if (!!a.blockedOnUser !== !!b.blockedOnUser)
+      return a.blockedOnUser ? -1 : 1;
+    const la = LIFE_RANK[a.lifecycle?.state ?? "active"];
+    const lb = LIFE_RANK[b.lifecycle?.state ?? "active"];
+    if (la !== lb) return la - lb;
+    return b.lastActivityAt - a.lastActivityAt;
+  });
   return rows;
 }
 
@@ -405,6 +518,20 @@ async function relaySeed(
       prompt: lines.join("\n"),
       origin,
     });
+    // Lifecycle auto-transition on settle (docs/conductor.md —
+    // worker list): cron sessions ALWAYS park; a closing text that
+    // ends with the ball in the owner's court becomes waiting with
+    // the one-line reason; anything else doesn't move the state
+    // (close-out → ready is the protocol's other door).
+    const t = lifecycleTransition(
+      lifecycleStore.get(entry.workerFolder, entry.sessionId),
+      {
+        kind: "settle",
+        cron: isCronSession(found?.session.messages ?? []),
+        ownerAction: reply ? ownerActionReason(reply) : undefined,
+      },
+    );
+    lifecycleSet(entry.workerFolder, entry.sessionId, t.entry);
     console.log(
       `[orchestrator] relayed "${entry.topic}" → conductor chat (grant ${grant})`,
     );
@@ -656,6 +783,14 @@ export async function dispatchTo(opts: {
     relays: 0,
   });
 
+  // Lifecycle: dispatch re-opens (the only road out of archived
+  // and ready — docs/conductor.md § worker list).
+  const t = lifecycleTransition(
+    lifecycleStore.get(opts.folder, workerSessionId),
+    { kind: "dispatch" },
+  );
+  lifecycleSet(opts.folder, workerSessionId, t.entry);
+
   return {
     ok: true,
     sessionId: workerSessionId,
@@ -757,4 +892,98 @@ for (const state of sessionManager.listFolders()) {
 // restart — the registry is durable, the subscriptions are not.
 for (const entry of listEntries()) {
   armRelay(entry);
+}
+
+// ── the owner's lifecycle taps (docs/conductor.md — worker list) ────
+
+/**
+ * The owner's spot-check on a ready session: it checks off →
+ * archived. Folded out of the list; transcript + search intact.
+ * Returns false when the session isn't ready (only ready sessions
+ * archive this way — machine proposes, owner confirms).
+ */
+export function ownerArchiveCheck(
+  folder: string,
+  sessionId: string,
+): boolean {
+  const prev = lifecycleStore.get(folder, sessionId);
+  if (!prev || prev.state !== "ready") return false;
+  const t = lifecycleTransition(prev, { kind: "ownerCheck" });
+  lifecycleSet(folder, sessionId, t.entry);
+  return true;
+}
+
+/** The owner's "needs more": back to waiting with the reason. */
+export function ownerNeedsMore(
+  folder: string,
+  sessionId: string,
+  reason?: string,
+): void {
+  const t = lifecycleTransition(lifecycleStore.get(folder, sessionId), {
+    kind: "needsMore",
+    reason,
+  });
+  lifecycleSet(folder, sessionId, t.entry);
+}
+
+/** The conductor's (or API's) explicit state set — any state. */
+export function lifecycleOverride(
+  folder: string,
+  sessionId: string,
+  state: "active" | "waiting" | "parked" | "ready" | "archived",
+  reason?: string,
+): void {
+  const prev = lifecycleStore.get(folder, sessionId);
+  const t = lifecycleTransition(prev, {
+    kind: "setState",
+    state,
+    reason,
+  });
+  // Evidence carries: re-readying an overridden session must not
+  // erase the close-out it is still waiting to be checked against
+  // (the board's lane reads this store directly; the owner's
+  // "awaiting your check" stays truthful). Only fresh evidence
+  // (a real close-out) replaces it.
+  const entry =
+    !t.entry.evidence && prev?.evidence ? { ...t.entry, evidence: prev.evidence } : t.entry;
+  lifecycleSet(folder, sessionId, entry);
+}
+
+/**
+ * The one-time archive sweep (docs/conductor.md — the ~130 old
+ * home-ass sessions as the demo case): archive every READY session
+ * in a folder. Cron sessions always park, never ready, so the sweep
+ * can never eat them (the never-done rule). Not run anywhere — the
+ * owner calls it deliberately (the conductor API's bulkArchive).
+ */
+export function archiveReadySweep(folder?: string): number {
+  let n = 0;
+  for (const l of lifecycleStore.all()) {
+    if (folder && l.folder !== folder) continue;
+    if (l.state !== "ready") continue;
+    lifecycleSet(l.folder, l.sessionId, { state: "archived" });
+    n += 1;
+  }
+  return n;
+}
+
+/**
+ * Worker close-out through the protocol (the orchestration MCP's
+ * set_digests closeOut lane). Evidence is required — a close-out
+ * without evidence is not a ready session, it's an unfinished one.
+ */
+export function workerCloseOut(
+  folder: string,
+  sessionId: string,
+  evidence: LifecycleEvidence,
+): { ok: boolean; state: string } {
+  const found = sessionManager.lookupSession(folder, sessionId);
+  const cron = isCronSession(found?.session.messages ?? []);
+  const t = lifecycleTransition(lifecycleStore.get(folder, sessionId), {
+    kind: "closeOut",
+    cron,
+    evidence,
+  });
+  lifecycleSet(folder, sessionId, t.entry);
+  return { ok: true, state: t.state };
 }

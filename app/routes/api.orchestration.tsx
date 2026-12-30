@@ -6,6 +6,10 @@ import {
   setConductorState,
   fleetRows,
   unown,
+  ownerArchiveCheck,
+  ownerNeedsMore,
+  lifecycleOverride,
+  archiveReadySweep,
 } from "~/lib/orchestrator.server";
 import { sessionManager } from "~/lib/sessions.server";
 
@@ -50,6 +54,12 @@ export async function action({ request }: Route.ActionArgs) {
     frozen?: unknown;
     autopilot?: unknown;
     unown?: unknown;
+    sessionId?: unknown;
+    check?: unknown;
+    needsMore?: unknown;
+    reason?: unknown;
+    setState?: unknown;
+    bulkArchive?: unknown;
   };
   try {
     body = await request.json();
@@ -74,6 +84,65 @@ export async function action({ request }: Route.ActionArgs) {
   if (typeof body.autopilot === "boolean") patch.autopilot = body.autopilot;
   if (patch.frozen !== undefined || patch.autopilot !== undefined) {
     setConductorState(folder, patch);
+  }
+
+  // The lifecycle taps (docs/conductor.md — worker list). The
+  // session may ride folder+sessionId or be resolved anywhere
+  // (chips carry ids only).
+  const resolveTarget = (
+    id: unknown,
+  ): { folder: string; sessionId: string } | null => {
+    if (typeof id !== "string" || !id) return null;
+    const found =
+      sessionManager.lookupAnywhere(id) ??
+      sessionManager.lookupSession(folder, id);
+    return found
+      ? { folder: found.state.path, sessionId: found.session.id }
+      : null;
+  };
+  if (body.check !== undefined) {
+    const t = resolveTarget(body.check);
+    if (!t) {
+      return Response.json({ error: "unknown session" }, { status: 404 });
+    }
+    if (!ownerArchiveCheck(t.folder, t.sessionId)) {
+      return Response.json(
+        { error: "only a ready session archives" },
+        { status: 409 },
+      );
+    }
+  }
+  if (body.needsMore !== undefined) {
+    const t = resolveTarget(body.needsMore);
+    if (!t) {
+      return Response.json({ error: "unknown session" }, { status: 404 });
+    }
+    ownerNeedsMore(
+      t.folder,
+      t.sessionId,
+      typeof body.reason === "string" && body.reason
+        ? `owner: ${body.reason.slice(0, 140)}`
+        : undefined,
+    );
+  }
+  if (body.setState !== undefined) {
+    const t = resolveTarget(body.sessionId ?? body.needsMore ?? body.check);
+    if (!t) {
+      return Response.json({ error: "unknown session" }, { status: 404 });
+    }
+    const st = body.setState as string;
+    if (!["active", "waiting", "parked", "ready", "archived"].includes(st)) {
+      return Response.json({ error: "bad state" }, { status: 400 });
+    }
+    lifecycleOverride(
+      t.folder,
+      t.sessionId,
+      st as "active" | "waiting" | "parked" | "ready" | "archived",
+    );
+  }
+  if (body.bulkArchive === true) {
+    const n = archiveReadySweep(typeof folder === "string" ? folder : undefined);
+    return Response.json({ ...snapshot(), archived: n });
   }
 
   return Response.json(snapshot());

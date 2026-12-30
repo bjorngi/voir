@@ -10,6 +10,7 @@ import {
   buildDigestMaterial,
   renderDigestMaterial,
 } from "./digests.server";
+import { workerCloseOut } from "./orchestrator.server";
 
 /**
  * The MCP-over-streamable-HTTP core behind /orchestrator/mcp
@@ -175,7 +176,7 @@ const SCHEMA_SET_DIGESTS = {
       description: "One entry per session in the batch.",
       items: {
         type: "object",
-        required: ["folder", "sessionId", "text"],
+        required: ["folder", "sessionId"],
         properties: {
           folder: { type: "string", description: "Absolute worktree path." },
           sessionId: { type: "string" },
@@ -183,6 +184,30 @@ const SCHEMA_SET_DIGESTS = {
             type: "string",
             description:
               "≤200 chars plain prose: what the session is about and where it stands.",
+          },
+          closeOut: {
+            type: "object",
+            description:
+              "Self-close-out (docs/conductor.md — the worker list). A session " +
+              "whose work is fully done replies with this instead of nothing: " +
+              "the machine proposes (ready — awaiting your check), the owner " +
+              "confirms (check → archived). Requires evidence; a session without " +
+              "it is ready for nothing. Cited only for the session's OWN folder.",
+            properties: {
+              tests: {
+                type: "string",
+                description: "Last e2e/test/verify state, one line.",
+              },
+              verified: {
+                type: "string",
+                description: "What was actually verified (never “everything”).",
+              },
+              delivered: {
+                type: "string",
+                description: "What was delivered, in one line.",
+              },
+            },
+            required: ["tests", "verified", "delivered"],
           },
         },
       },
@@ -384,12 +409,23 @@ function callDispatch(
   });
 }
 
+/** The refusal every role-gated tool gives before registration lands:
+ *  fail closed, but name the retry so the model can just try again. */
+function notRegistered(id: unknown): ReturnType<typeof toolError> {
+  return toolError(
+    id,
+    "This folder is registered with voir but its agent hasn't finished " +
+      "registering yet (a second or two at boot). Retry this call shortly.",
+  );
+}
+
 async function callTool(
   id: unknown,
   name: string,
   args: Record<string, unknown>,
-  state: FolderState,
+  bound: { folder: string; state: FolderState | undefined },
 ) {
+  const state = bound.state;
   switch (name) {
     case "fleet_inventory":
       return textResult(id, fleetInventoryText());
@@ -404,6 +440,7 @@ async function callTool(
     case "search_transcripts":
       return textResult(id, await searchText(String(args.query ?? "")));
     case "dispatch": {
+      if (!state) return notRegistered(id);
       if (state.role !== "conductor") {
         return toolError(id, "dispatch is a conductor-only tool.");
       }
@@ -434,6 +471,7 @@ async function callTool(
       return textResult(id, renderRefusal(res as unknown as Record<string, unknown>));
     }
     case "send_to_session": {
+      if (!state) return notRegistered(id);
       if (state.role !== "conductor") {
         return toolError(id, "send_to_session is a conductor-only tool.");
       }
@@ -461,29 +499,64 @@ async function callTool(
       return textResult(id, renderRefusal(res as unknown as Record<string, unknown>));
     }
     case "set_digests": {
-      if (state.role !== "digest") {
-        return toolError(id, "set_digests is a digest-agent-only tool.");
-      }
+      if (!state) return notRegistered(id);
       const digests = args.digests;
       if (!Array.isArray(digests)) {
-        return toolError(id, "digests must be an array.");
+        return toolError(id, "set_digests must carry a digests array.");
       }
+      const isDigestAgent = state.role === "digest";
       let n = 0;
+      let closed = 0;
       for (const d of digests) {
         if (!d || typeof d !== "object") continue;
-        const { folder, sessionId, text } = d as {
+        const { folder, sessionId, text, closeOut } = d as {
           folder?: unknown;
           sessionId?: unknown;
           text?: unknown;
+          closeOut?: unknown;
         };
-        if (
-          typeof folder !== "string" ||
-          typeof sessionId !== "string" ||
-          typeof text !== "string" ||
-          !text
-        ) {
+        if (typeof folder !== "string" || typeof sessionId !== "string") {
           continue;
         }
+        if (closeOut && typeof closeOut === "object") {
+          // The self-close-out lane (docs/conductor.md — worker list):
+          // ANY registered agent may close out its OWN session with
+          // evidence — the machine proposals the owner then checks
+          // off. The digest agent still may not close out other
+          // sessions' work (its lane is summaries, not verdicts).
+          if (folder !== state.path) {
+            return toolError(
+              id,
+              "closeOut only applies to your own folder's sessions.",
+            );
+          }
+          const ev = closeOut as Record<string, unknown>;
+          if (
+            typeof ev.tests !== "string" ||
+            typeof ev.verified !== "string" ||
+            typeof ev.delivered !== "string"
+          ) {
+            return toolError(
+              id,
+              "closeOut needs evidence: tests, verified, delivered - a close-out without evidence is an unfinished session.",
+            );
+          }
+          const res = workerCloseOut(folder, sessionId, {
+            tests: ev.tests.slice(0, 240),
+            verified: ev.verified.slice(0, 240),
+            delivered: ev.delivered.slice(0, 240),
+          });
+          closed += res.state === "ready" ? 1 : 0;
+          n++;
+          continue;
+        }
+        if (!isDigestAgent) {
+          return toolError(
+            id,
+            "set_digests summaries are a digest-agent-only write; workers call it only with closeOut.",
+          );
+        }
+        if (typeof text !== "string" || !text) continue;
         digestStore.set(folder, sessionId, {
           text: text.slice(0, 500),
           at: Date.now(),
@@ -492,7 +565,16 @@ async function callTool(
         });
         n++;
       }
-      return textResult(id, `Stored ${n} digest${n === 1 ? "" : "s"}.`);
+      const parts: string[] = [];
+      if (n > closed)
+        parts.push(
+          "Stored " + (n - closed) + " digest" + (n - closed === 1 ? "" : "s") + ".",
+        );
+      if (closed > 0)
+        parts.push(
+          closed + " session" + (closed === 1 ? "" : "s") + " proposed ready (awaiting the owner's check).",
+        );
+      return textResult(id, parts.join(" ") || "Nothing stored.");
     }
     default:
       return rpcError(id, ERR_INVALID_PARAMS, `Unknown tool: ${name}`);
@@ -503,7 +585,27 @@ async function callTool(
 // Binding + protocol
 // ---------------------------------------------------------------------
 
-function bind(request: Request): { state: FolderState } | { error: Response } {
+/**
+ * Resolve the caller's agent, WITHOUT failing when it isn't registered
+ * yet.
+ *
+ * This is the fix for a startup race that made the whole toolset
+ * invisible: voir's extension registers the server at agent boot, the
+ * MCP client probes it (initialize + tools/list) a second later, and
+ * the launcher's own `POST /api/folders` lands a moment after that.
+ * A 404 on the probe left the client in a failed/backoff state — the
+ * conductor then reported "zero tools registered" for its whole life,
+ * while the same server answered tools/list fine from curl.
+ *
+ * Discovery is therefore registration-independent: `initialize`,
+ * `tools/list`, the read tools and every tool's argument validation
+ * need only the folder path (already in the URL). The ROLE is what
+ * needs the registration, and role is checked at CALL time — where a
+ * not-yet-registered folder stays fail-closed, one retry away.
+ */
+function bind(
+  request: Request,
+): { folder: string; state: FolderState | undefined } | { error: Response } {
   const token = process.env.VOIR_ORCHESTRATOR_TOKEN;
   if (!token) {
     return {
@@ -536,27 +638,16 @@ function bind(request: Request): { state: FolderState } | { error: Response } {
       ),
     };
   }
-  const state = sessionManager.getFolder(path, agent);
-  if (!state) {
-    return {
-      error: Response.json(
-        {
-          error:
-            `No registered agent for ${path}` +
-            (agent ? ` named ${agent}` : ""),
-        },
-        { status: 404 },
-      ),
-    };
-  }
-  return { state };
+  // Undefined while the launcher's registration is still in flight;
+  // role-gated tools refuse at call time instead of hiding the server.
+  return { folder: path, state: sessionManager.getFolder(path, agent) };
 }
 
 /** Handle one JSON-RPC request (has an id). Async: dispatch-class
  *  tools create/seed sessions before answering. */
 async function handleRpc(
   msg: RpcMessage,
-  state: FolderState,
+  bound: { folder: string; state: FolderState | undefined },
 ): Promise<ReturnType<typeof rpcResult> | ReturnType<typeof rpcError>> {
   switch (msg.method) {
     case "initialize": {
@@ -582,7 +673,7 @@ async function handleRpc(
       };
       const name = String(params.name ?? "");
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      return callTool(msg.id, name, args, state);
+      return callTool(msg.id, name, args, bound);
     }
     default:
       return rpcError(
@@ -625,7 +716,7 @@ export async function orchMcpPost(request: Request): Promise<Response> {
         (item): item is RpcMessage =>
           !!item && typeof item === "object" && isRequest(item as RpcMessage),
       )
-      .map((msg) => handleRpc(msg, bound.state));
+      .map((msg) => handleRpc(msg, bound));
     if (replies.length === 0) return new Response(null, { status: 202 });
     return Response.json(await Promise.all(replies));
   }
@@ -640,6 +731,6 @@ export async function orchMcpPost(request: Request): Promise<Response> {
   if (!isRequest(msg)) {
     return new Response(null, { status: 202 });
   }
-  const reply = await handleRpc(msg, bound.state);
+  const reply = await handleRpc(msg, bound);
   return Response.json(reply);
 }

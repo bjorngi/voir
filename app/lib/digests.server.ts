@@ -52,8 +52,14 @@ export interface DigestEntry {
 }
 
 interface DigestFile {
-  version: 1;
+  version: 2;
   entries: Record<string, DigestEntry>;
+  /**
+   * The session lifecycle (docs/conductor.md — the worker list):
+   * keyed the same way as entries, written by the same debounced
+   * atomic write. Absent in v1 files (loaded as empty).
+   */
+  lifecycle: Record<string, LifecycleEntry>;
 }
 
 function storePath(): string {
@@ -74,12 +80,16 @@ let writeQueued: DigestFile | null = null;
 /** Sync lazy read (the session-status store pattern). */
 function load(): DigestFile {
   if (cache) return cache;
-  cache = { version: 1, entries: {} };
+  cache = { version: 2, entries: {}, lifecycle: {} };
   try {
     const raw = readFileSync(storePath(), "utf8");
-    const parsed = JSON.parse(raw) as DigestFile;
+    const parsed = JSON.parse(raw) as Partial<DigestFile>;
     if (parsed && typeof parsed === "object" && parsed.entries) {
-      cache = { version: 1, entries: parsed.entries };
+      cache = {
+        version: 2,
+        entries: parsed.entries,
+        lifecycle: parsed.lifecycle ?? {},
+      };
     }
   } catch {
     // absent/corrupt → empty store; the write path recreates it.
@@ -344,4 +354,212 @@ export async function runBatch(): Promise<{ seeded: number }> {
 /** Sessions pending digest (test visibility). */
 export function dirtyDigestCount(): number {
   return dirty.size;
+}
+
+// ── the session lifecycle (docs/conductor.md — the worker list) ─────
+
+/**
+ * Where each session sits in its lifecycle, as the owner settled it:
+ *
+ *   active   — work in flight or expected (dispatch ⇒ active)
+ *   waiting  — blocked on the owner; carries a one-line reason
+ *   parked   — dormant by design; cron-seeded sessions ALWAYS park
+ *              after settle (never done — the sweep must not eat them)
+ *   ready    — the worker closed itself out through the close-out
+ *              protocol (evidence: last test state, what was verified,
+ *              the delivered one-liner, next: nothing)
+ *   archived — the owner's spot-check checked it off; folded out of
+ *              the list, transcript + search intact forever
+ *
+ * Dispatching into any state re-opens it (active). Machine proposes,
+ * owner confirms: ONLY his tap archives — there is no auto-done.
+ */
+export type LifecycleState =
+  | "active"
+  | "waiting"
+  | "parked"
+  | "ready"
+  | "archived";
+
+export interface LifecycleEvidence {
+  /** Last e2e/test/verify state, one line. */
+  tests?: string;
+  /** What was actually verified (not "everything"). */
+  verified?: string;
+  /** What was delivered, in one line. */
+  delivered?: string;
+}
+
+export interface LifecycleEntry {
+  state: LifecycleState;
+  /** Epoch ms of the last transition. */
+  at: number;
+  /** waiting: the one-line reason (whose call it is). */
+  reason?: string;
+  /** ready: the close-out evidence. */
+  evidence?: LifecycleEvidence;
+}
+
+/** The lifecycle store, in the same file as the digests (one DB). */
+export const lifecycleStore = {
+  get(folder: string, sessionId: string): LifecycleEntry | undefined {
+    return load().lifecycle[keyOf(folder, sessionId)];
+  },
+  /** Everything, for fleet rows and tests. */
+  all(): Array<{ folder: string; sessionId: string } & LifecycleEntry> {
+    const out: Array<{ folder: string; sessionId: string } & LifecycleEntry> =
+      [];
+    for (const [k, v] of Object.entries(load().lifecycle)) {
+      const i = k.indexOf(KEY_SEP);
+      if (i === -1) continue;
+      out.push({ folder: k.slice(0, i), sessionId: k.slice(i + 1), ...v });
+    }
+    return out;
+  },
+};
+
+/** Raw write — the transition functions below are the callers. */
+export function lifecycleSet(
+  folder: string,
+  sessionId: string,
+  entry: Omit<LifecycleEntry, "at"> & { at?: number },
+): LifecycleEntry {
+  const data = load();
+  const full: LifecycleEntry = { at: Date.now(), ...entry };
+  data.lifecycle[keyOf(folder, sessionId)] = full;
+  scheduleWrite();
+  return full;
+}
+
+/**
+ * Does this session exist in a cron lane? Cron-seeded sessions carry
+ * their seeding marker (`[from: cron/…`, the conductor-log shape) in
+ * their earliest message — recurring by type, never done.
+ */
+export function isCronSession(messages: Array<ChatMessage>): boolean {
+  const first = messages.find((m) => m.kind === "text");
+  return /^(\[from: cron\/|\[cron:)/.test(first?.text ?? "");
+}
+
+/**
+ * Does a settled worker's closing text end with the ball in the
+ * owner's court? Same vocabulary as the blocked-on-user derivation
+ * (orchestrator.server.ts) — the one-line reason is the sentence.
+ */
+export function ownerActionReason(text: string): string | undefined {
+  const m =
+    /\b(?:needs?|waiting (?:on|for)|blocked (?:on|by)) (?:Bjørn|you|the user|your)\b/i.exec(
+      text,
+    );
+  if (!m) return undefined;
+  const start = Math.max(
+    text.lastIndexOf(".", m.index),
+    text.lastIndexOf("\n", m.index),
+    text.lastIndexOf("\n\n", m.index),
+  ) + 1;
+  let end = -1;
+  for (const stop of [".", "!", "?", "\n"]) {
+    const i = text.indexOf(stop, m.index + m[0].length);
+    if (i !== -1 && (end === -1 || i < end)) end = i;
+  }
+  return text
+    .slice(start, end === -1 ? text.length : end)
+    .trim()
+    .slice(0, 160)
+    .trim();
+}
+
+/**
+ * The one transition function — every lifecycle move in voir goes
+ * through here, so the rules live in exactly one place (unit-
+ * tested). Undefined `prev` reads as "never dispatched, no state":
+ * only an explicit event creates a state; relays/cron settle paths
+ * always carry enough context to make one.
+ */
+export function lifecycleTransition(
+  prev: LifecycleEntry | undefined,
+  event:
+    | { kind: "dispatch" }
+    | {
+        kind: "settle";
+        cron: boolean;
+        ownerAction?: string;
+        workerText?: string;
+      }
+    | {
+        kind: "closeOut";
+        cron: boolean;
+        evidence: LifecycleEvidence;
+      }
+    | { kind: "ownerCheck" }
+    | { kind: "needsMore"; reason?: string }
+    | { kind: "setState"; state: LifecycleState; reason?: string },
+): { state: LifecycleState; entry: Omit<LifecycleEntry, "at"> } {
+  switch (event.kind) {
+    case "dispatch": {
+      // ③ dispatching re-opens — the only road out of archived/ready.
+      return { state: "active", entry: { state: "active" } };
+    }
+    case "settle": {
+      if (event.cron) {
+        // ② cron is recurring by type — it parks after settle,
+        // whether or not a close-out ever arrives.
+        return {
+          state: "parked",
+          entry: { state: "parked", reason: "cron — settles park by type" },
+        };
+      }
+      if (event.ownerAction) {
+        return {
+          state: "waiting",
+          entry: {
+            state: "waiting",
+            reason: event.ownerAction,
+          },
+        };
+      }
+      // Plain settle: unlisted by the owner's rules — the state stays
+      // (no fabrication; dispatch may still come, close-out may still
+      // land). An unclassified fresh session stays active.
+      return {
+        state: prev?.state ?? "active",
+        entry: prev ?? { state: "active" },
+      };
+    }
+    case "closeOut": {
+      // ② close-out never completes a cron session — it parks.
+      if (event.cron) {
+        return {
+          state: "parked",
+          entry: {
+            state: "parked",
+            reason: "cron — closes park, never done",
+          },
+        };
+      }
+      return {
+        state: "ready",
+        entry: { state: "ready", evidence: event.evidence },
+      };
+    }
+    case "ownerCheck": {
+      // ① the machine proposes (ready), the owner confirms.
+      return { state: "archived", entry: { state: "archived" } };
+    }
+    case "needsMore": {
+      return {
+        state: "waiting",
+        entry: {
+          state: "waiting",
+          reason: event.reason ?? "owner: needs more work",
+        },
+      };
+    }
+    case "setState": {
+      return {
+        state: event.state,
+        entry: { state: event.state, reason: event.reason },
+      };
+    }
+  }
 }

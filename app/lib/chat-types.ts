@@ -189,6 +189,18 @@ export type ChatMessage =
        * (`unknown`) on purpose — consumers validate the shape.
        */
       rawInput?: unknown;
+      /**
+       * Wire hygiene (app/lib/wire-truncate.server.ts): true when the
+       * serialized copy of this message capped over-size tool output —
+       * the persisted/in-memory transcript is never touched. The Tool
+       * card offers "show full output", which fetches the untruncated
+       * message from /api/sessions/:id/message. Absent = full copy.
+       */
+      outputTruncated?: boolean;
+      /** Bytes dropped by the wire cap (informational, for the
+       * affordance's "(N KB)" label). Only present with
+       * outputTruncated. */
+      truncatedBytes?: number;
       /** Answer-pairing anchor (see kind:"text" replyTo). */
       replyTo?: string;
       at: number;
@@ -468,6 +480,33 @@ export interface FleetRow {
   lastActivityAt: number;
   /** How many relay seeds this worker has produced so far. */
   relays: number;
+  /**
+   * Blocked on the user (docs/conductor.md — the distinct state
+   * `waiting` deliberately doesn't encode): a pending ask_user with
+   * no human answer yet, or the worker's final message explicitly
+   * naming Bjørn as what it's waiting for. Purely derived from the
+   * session transcript on every fleet poll — a human turn on the
+   * worker session clears it; nothing is stored.
+   */
+  blockedOnUser?: { what: string; at: number };
+  /**
+   * The session lifecycle (docs/conductor.md — worker list): what
+   * the list sorts and folds by, with the ready lane's evidence.
+   * Absent = active-by-default (never dispatched, or dispatch
+   * stamped before the lifecycle landed).
+   */
+  lifecycle?: LifecycleInfo;
+}
+
+export interface LifecycleInfo {
+  state: "active" | "waiting" | "parked" | "ready" | "archived";
+  at: number;
+  reason?: string;
+  evidence?: {
+    tests?: string;
+    verified?: string;
+    delivered?: string;
+  };
 }
 
 /**

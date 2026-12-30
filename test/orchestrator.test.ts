@@ -17,6 +17,7 @@ import {
   conductorInfo,
   humanBudget,
   relayGrantMax,
+  blockedOnUserOf,
   chainMax,
 } from "../app/lib/orchestrator.server";
 import { digestStore, digestFresh } from "../app/lib/digests.server";
@@ -189,4 +190,92 @@ test("digest store: set/get/all + freshness bound", () => {
     "all entries carry their text",
   );
   void ROOT; // path anchor — keeps the URL import honest
+});
+
+// ── blocked-on-user ──────────────────────────────────────────────────
+
+/** Build a session tail from raw messages — blockedOnUserOf walks
+ *  the transcript, so the tests are transcript-shaped. */
+const sess = (messages: ChatMessage[]): SessionState => ({
+  id: "s",
+  createdAt: Date.now(),
+  busy: false,
+  messages,
+});
+const user = (text: string): ChatMessage => ({
+  id: crypto.randomUUID(),
+  role: "user",
+  kind: "text",
+  text,
+  at: Date.now(),
+});
+const agent = (text: string): ChatMessage => ({
+  id: crypto.randomUUID(),
+  role: "agent",
+  kind: "text",
+  text,
+  at: Date.now(),
+});
+const askTool = (question: string): ChatMessage => ({
+  id: crypto.randomUUID(),
+  role: "agent",
+  kind: "tool",
+  toolCallId: crypto.randomUUID(),
+  title: "ask_user",
+  status: "completed",
+  rawInput: { questions: [{ question }] },
+  at: Date.now(),
+});
+
+test("blockedOnUserOf: a pending ask_user is blocked; relays don't answer it", () => {
+  // Pending question → blocked, what names the question.
+  const blocked = blockedOnUserOf(sess([user("do the thing"), askTool("Which database?")]));
+  assert.ok(blocked);
+  assert.match(blocked.what, /Which database\?/);
+
+  // A machine relay (worker/inbox seed) is NOT a human answer —
+  // the question stays pending across relay traffic.
+  const relayed = blockedOnUserOf(
+    sess([user("go"), askTool("Which way?"), user("[from: worker x] state: waiting")]),
+  );
+  assert.ok(relayed, "relays do not clear a pending question");
+
+  // A human message after the question clears it.
+  const answered = blockedOnUserOf(
+    sess([user("go"), askTool("Which way?"), user("PostgreSQL")]),
+  );
+  assert.equal(answered, undefined, "the human's answer clears it");
+});
+
+test("blockedOnUserOf: an explicit 'needs Bjørn' statement is blocked; ordinary tails are not", () => {
+  const explicit = blockedOnUserOf(
+    sess([
+      user("fix it"),
+      agent("Done with the parser. I need Bjørn to confirm the rollout window before I tag the release."),
+    ]),
+  );
+  assert.ok(explicit);
+  assert.match(explicit.what, /confirm the rollout window/);
+
+  // Idle-waiting — finished a turn, nothing needed — stays waiting.
+  assert.equal(
+    blockedOnUserOf(sess([user("fix it"), agent("Done. Tests pass.")])),
+    undefined,
+  );
+
+  // A statement followed by a human reply is resolved.
+  assert.equal(
+    blockedOnUserOf(
+      sess([user("fix it"), agent("I need Bjørn to confirm."), user("confirmed")]),
+    ),
+    undefined,
+  );
+
+  // An unanswered question AFTER the needs-statement wins (newest
+  // pending signal is the one Bjørn must act on).
+  const reAsked = blockedOnUserOf(
+    sess([agent("I need Bjørn to confirm."), askTool("Or should I just deploy?")]),
+  );
+  assert.ok(reAsked);
+  assert.match(reAsked.what, /Or should I just deploy\?/);
 });

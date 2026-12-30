@@ -23,9 +23,12 @@ const VERSION = "voir-v2";
 const OFFLINE_URL = "/offline.html";
 // Distinct pools so the page's inventory/quota math (pane-cache.ts)
 // can reason about them by name: documents, fingerprints, thumbs.
-const DOCS_CACHE = "voir-docs-v2";
-const ASSETS_CACHE = "voir-assets-v2";
-const THUMBS_CACHE = "voir-thumbs-v2";
+// Same pool names as pane-cache.ts — the page writes the docs, the
+// SW serves them; a mismatch here is invisible online and fatal
+// offline (the fallback reads an empty pool).
+const DOCS_CACHE = "voir-docs-v1";
+const GET_POOL = "voir-get-v1";
+const THUMBS_CACHE = "voir-thumbs-v1";
 const DB_NAME = "voir-db";
 const ASSET_CAP = 400;
 const THUMB_CAP = 200;
@@ -205,14 +208,14 @@ self.addEventListener("fetch", (event) => {
   if (request.method === "GET" && (url.pathname.startsWith("/api/uploads/") || /\.(png|jpe?g|gif|webp|avif)$/i.test(url.pathname))) {
     event.respondWith(
       (async () => {
-        const cache = await caches.open(VERSION);
+        const cache = await caches.open(THUMBS_CACHE);
         const hit = await cache.match(request);
         if (hit) return hit;
         try {
           const res = await fetch(request);
           if (res.ok) {
             await cache.put(request, res.clone());
-            void trimCache(VERSION, THUMB_CAP);
+            void trimCache(THUMBS_CACHE, THUMB_CAP);
           }
           return res;
         } catch {
@@ -234,8 +237,30 @@ self.addEventListener("fetch", (event) => {
           const res = await fetch(request);
           return res;
         } catch {
-          const cache = await caches.open(VERSION);
-          const doc = await cache.match(docKey(request.url));
+          const cache = await caches.open(DOCS_CACHE);
+          // Encoding drift between the page's location.href and this
+          // request's url would be invisible online and fatal here —
+          // an exact match first, then a normalized scan.
+          const want = docKey(request.url);
+          let doc = await cache.match(want);
+          if (!doc) {
+            const normalize = (k) => {
+              const u = new URL(k.url);
+              u.searchParams.delete("shared");
+              u.searchParams.delete("attach");
+              u.searchParams.sort();
+              return u.pathname + u.search;
+            };
+            for (const k of await cache.keys()) {
+              if (normalize(k) === want) {
+                const m = await cache.match(k);
+                if (m) {
+                  doc = m;
+                  break;
+                }
+              }
+            }
+          }
           if (doc) return doc;
           const offline = await cache.match(OFFLINE_URL);
           return offline || Response.error();
@@ -245,19 +270,23 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Build assets (Vite fingerprints): stale-while-revalidate. The
-  // cached hit is always valid for its own fingerprint; the refresh
-  // keeps later navigations warm when the network is around.
-  if (request.method === "GET" && url.pathname.startsWith("/assets/")) {
+  // Same-origin static GETs (build assets, fonts, icons, the
+  // manifest — and in dev mode, the unbundled module graph too):
+  // stale-while-revalidate. NEVER /api/ — those are live data and
+  // the SSE stream; the page owns their freshness. The cached hit
+  // of a fingerprinted asset is always valid; a dev module may go
+  // stale, but a cold offline boot reads it (the cache beats the
+  // lie that nothing can load).
+  if (request.method === "GET" && request.mode !== "navigate" && !url.pathname.startsWith("/api/")) {
     event.respondWith(
       (async () => {
-        const cache = await caches.open(VERSION);
+        const cache = await caches.open(GET_POOL);
         const hit = await cache.match(request);
         const network = fetch(request)
           .then((res) => {
             if (res && res.ok) {
               cache.put(request, res.clone());
-              trimCache(VERSION, ASSET_CAP);
+              trimCache(GET_POOL, ASSET_CAP);
             }
             return res;
           })
@@ -375,7 +404,12 @@ self.addEventListener("notificationclick", (event) => {
                 });
                 staged = true;
                 if (self.registration.sync) {
-                  await self.registration.sync.register("voir-outbox");
+                  try {
+                    await self.registration.sync.register("voir-outbox");
+                  } catch {
+                    // Not granted (permission, headless, iOS) — the
+                    // page's flush loop is the fallback.
+                  }
                 }
               } catch {
                 staged = false;

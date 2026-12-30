@@ -544,3 +544,78 @@ test("conductor — three entry points, the fleet board and chips render", async
   // No sideways leak with the board + chat stacked on a 390px pane.
   await expectNoHorizontalOverflow(page, "/c");
 });
+
+// ── Offline mode (docs/offline.md) ─────────────────────────────────
+// The read half (SW + IDB cache-on-visit) and the write half (the
+// outbox + verified-ack flush), against the mock stack. The double-
+// send assertion is the make-or-break property: one message, one
+// echo, no matter how the retry lands.
+
+const OFFLINE_TAG = "staged while offline";
+
+test("offline — a message goes staged (pill, strip) and flushes exactly once", async ({
+  page,
+}) => {
+  await openSession(page, SHORT_A, "Fix flaky E2E tests", "dynamic allocation");
+  const context = page.context();
+  const tagged = `${OFFLINE_TAG} [${test.info().project.name}]`;
+
+  // Go offline mid-chat (the live page keeps everything in memory;
+  // SSE dies, the honesty state takes over).
+  await context.setOffline(true);
+  // The staged path exercises the send seam's network-failure branch
+  // through the same composer the online turn uses (with the dev
+  // hydration retry — a keystroke into unhydrated markup vanishes).
+  const composer = page.locator("textarea").first();
+  const pill = page.locator(".msg-pending-pill");
+  const strip = page.locator(".outbox-strip-queued");
+  await expect(async () => {
+    if ((await strip.count()) > 0) return; // a previous attempt landed
+    await composer.fill(tagged);
+    await composer.press("Control+Enter");
+    await expect(pill.first()).toBeVisible({ timeout: 10_000 });
+  }).toPass({ timeout: 45_000, intervals: [1_000] });
+  await expect(strip).toContainText(/queued/);
+  // Honest state lines (staged ≠ sent; stale ≠ live).
+  await expect(page.locator(".outbox-strip-queued")).toContainText(
+    /sending when you/,
+  );
+
+  // Back online: the verified-ack flush. The pill swaps for the
+  // server-truth message; the mock's echo (`You said: …`) proves the
+  // agent got it — and must appear EXACTLY once (a retry double-send
+  // would echo twice; the clientId dedupe forbids that).
+  await context.setOffline(false);
+  await expect(strip).toHaveCount(0, { timeout: 30_000 });
+  await expect(pill).toHaveCount(0, { timeout: 30_000 });
+  await expect(page.getByText(`You said: "${tagged}"`)).toHaveCount(1, {
+    timeout: 30_000,
+  });
+});
+
+test("offline — a cold reload on the same URL boots from the cached document", async ({
+  page,
+}) => {
+  await openSession(
+    page,
+    SHORT_B,
+    "Parse CSV edge cases",
+    "state machine: track quote state",
+  );
+  // Cache-on-visit needs the pane write (1s debounce) and the
+  // document write (2.5s deferral) to land while online.
+  await page.waitForTimeout(5_000);
+  const context = page.context();
+  await context.setOffline(true);
+  await page.reload();
+  // The SW served the cached document; the boot probe fails; the
+  // honesty banner renders, and the cached transcript reads.
+  await expect(page.locator(".offline-banner")).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator(".offline-banner")).toContainText(/Offline/);
+  // And the connection is restorable: back online, a reload is the
+  // live app again (tap-to-go-live, never an automatic one).
+  await context.setOffline(false);
+  await expect(page.locator(".offline-banner")).toHaveCount(0, {
+    timeout: 30_000,
+  });
+});

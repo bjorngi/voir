@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sessionManager } from "../app/lib/sessions.server";
+import type { ChatMessage } from "../app/lib/chat-types";
 import {
   stripVoirMarker,
   voirMarker,
@@ -88,12 +89,18 @@ test("a client id makes the transcript message idempotent", async () => {
     );
     assert.deepEqual(ack, { id: CLIENT, duplicate: false });
 
-    const mine = session.messages.filter((m) => m.id === CLIENT);
-    assert.equal(mine.length, 1, "exactly one transcript message");
-    assert.equal(mine[0].text, "redeploy the torin secret");
+    const userTexts = session.messages.filter(
+      (m): m is ChatMessage & { kind: "text" } => m.id === CLIENT,
+    );
+    assert.equal(userTexts.length, 1, "exactly one transcript message");
+    assert.equal(userTexts[0].text, "redeploy the torin secret");
     // The marker must not leak into the display text — it rode the
     // prompt blocks, and the projection strips it.
-    assert.equal(mine[0].text.includes("[voir:"), false, "no marker in display");
+    assert.equal(
+      userTexts[0].text.includes("[voir:"),
+      false,
+      "no marker in display",
+    );
 
     // 2. Retried accept (lost ack): deduped by id, nothing pushed.
     const retry = await sessionManager.sendMessage(
@@ -114,7 +121,10 @@ test("a client id makes the transcript message idempotent", async () => {
     // id there. The mock joins prompt text blocks with spaces, the
     // inline-marker shape real pi can produce too.
     const replayed = await sessionManager.loadSession(folder, session.id);
-    const restored = replayed.messages.find((m) => m.role === "user");
+    const restored = replayed.messages.find(
+      (m): m is ChatMessage & { kind: "text" } =>
+        m.role === "user" && m.kind === "text",
+    );
     assert.ok(restored, "replay produced a user message");
     assert.equal(restored.id, CLIENT, "replay restored the client id");
     assert.equal(

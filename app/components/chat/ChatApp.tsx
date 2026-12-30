@@ -29,6 +29,10 @@ import { ChangesView } from "~/components/ChangesView";
 import { FileExplorer } from "~/components/FileExplorer";
 import { InfoView } from "~/components/InfoView";
 import { ChatView } from "./ChatView";
+import {
+  MISC_CONDUCTOR_HOME,
+  setMisc,
+} from "~/lib/offline/pane-cache";
 import { ConductorRow } from "./ConductorRow";
 import { FleetBoard } from "./FleetBoard";
 import { ShowBarButton, TopBar, type ChangesBadge } from "./TopBar";
@@ -46,6 +50,16 @@ export function ChatApp({
   conductor?: ConductorInfo & { fleet: FleetRow[] };
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  // The conductor-home mapping (docs/offline.md): where /c resolves
+  // offline — the pane currently behind the conductor route, recorded
+  // on every visit while online.
+  useEffect(() => {
+    if (!conductor || data.k !== "chat") return;
+    void setMisc(MISC_CONDUCTOR_HOME, {
+      folder: data.folder.path,
+      sessionId: data.session.id,
+    }).catch(() => {});
+  }, [conductor, data]);
   // Voice conversation mode: the mode flag lives here (the Header
   // renders the toggle), the actual machine lives in ChatView.
   const [voiceActive, setVoiceActive] = useState(false);

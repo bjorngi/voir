@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useFetcher } from "react-router";
+import { isOfflineNow, useOfflineFlag, sendOrStage } from "~/lib/offline/outbox";
 import type { SlashCommand, ImageRef } from "~/lib/chat-types";
 import { appendFinal } from "~/lib/dictation";
 import { fuzzyFiles } from "~/lib/fuzzy";
@@ -215,7 +215,8 @@ export function Composer({
    *  reconnecting. Empty string hides it. */
   status?: string;
 }) {
-  const fetcher = useFetcher<{ error?: string; ok?: boolean }>();
+  const [sendError, setSendError] = useState<string | undefined>(undefined);
+  const offline = useOfflineFlag();
   // Draft key: per folder+session, so switching conversations keeps
   // drafts separate.
   const draftKey = folder + "\n" + sessionId;
@@ -678,6 +679,13 @@ export function Composer({
 
   async function uploadOne(raw: File) {
     const key = `pick-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // Offline v1 (docs/offline.md): images must be picked online —
+    // uploads happen at pick time and the outbox only carries ids
+    // (the upload store serves the bytes at flush). An offline pick
+    // degrades honestly on the chip itself, not in a queue.
+    if (isOfflineNow()) {
+      throw new Error("offline — attach while online");
+    }
     const previewUrl = URL.createObjectURL(raw);
     setImages((arr) => [
       ...arr,
@@ -720,7 +728,7 @@ export function Composer({
     });
   }
 
-  function send() {
+  async function send() {
     if (dictating) stopDictation();
     // In-flight uploads: never send half a set — the button is
     // dimmed while any upload runs, but guard the keyboard path
@@ -736,7 +744,12 @@ export function Composer({
     // into from the chat UI.
     const payload = {
       text: text.trim(),
-      resources: mentions,
+      resources: mentions.map((m) => ({
+        key: m.key,
+        relPath: m.relPath,
+        name: m.name,
+        ...(m.mimeType ? { mimeType: m.mimeType } : {}),
+      })),
       images: uploadedImages.map((i) => ({ id: i.id, name: i.name })),
     };
     setText("");
@@ -748,13 +761,12 @@ export function Composer({
       return [];
     });
     onSent?.();
-    fetcher.submit(
-      { intent: "send", payload: JSON.stringify(payload) },
-      {
-        method: "post",
-        action: sessionUrl(folder, sessionId),
-      },
-    );
+    // One send seam for every sender (docs/offline.md): network
+    // failure stages to the outbox (the pending pill appears via
+    // the useOutboxList subscription); a server rejection shows
+    // here, the same line the fetcher surface used.
+    const out = await sendOrStage(folder, sessionId, payload);
+    if ("error" in out) setSendError(out.error);
     // On touch devices the keyboard must go away after sending: the
     // transcript is what the user wants to read, and a phone keyboard
     // covers half of it. SEND cannot rely on the tap moving focus — its
@@ -1004,8 +1016,8 @@ export function Composer({
         </div>
       )}
 
-      {fetcher.data?.error && (
-        <div className="mb-2 px-2 text-xs text-rose-400">{fetcher.data.error}</div>
+      {sendError && (
+        <div className="mb-2 px-2 text-xs text-rose-400">{sendError}</div>
       )}
 
       {/* One row at every width. On a phone this used to stack the

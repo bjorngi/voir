@@ -18,6 +18,20 @@ import type { Tts } from "~/lib/use-tts";
 import { useVoiceMode } from "~/lib/use-voice";
 import { useVoicePrefs, AUTO_SEND_MS } from "~/lib/voice-settings";
 import { MessageBubble } from "~/components/Message";
+import {
+  discardEntry,
+  retryFailedEntry,
+  sendOrStage,
+  useOfflineFlag,
+  useOutboxList,
+  outboxMessages,
+} from "~/lib/offline/outbox";
+import {
+  stampPane,
+  putPane,
+  getPane,
+  PANE_SCHEMA,
+} from "~/lib/offline/pane-cache";
 import { Composer } from "~/components/Composer";
 import { ModelSheet, usePendingSet } from "./ModelSheet";
 import { VoicePanel } from "./VoicePanel";
@@ -179,6 +193,52 @@ export function ChatView({
   const visible = usePageVisible();
   const scrollRef = useAutoScroll<HTMLDivElement>([messages, visible]);
 
+  // ── the outbox (docs/offline.md): entries for THIS session, the
+  // offline verdict, and the flush triggers' nudge on wake. ──
+  const outbox = useOutboxList();
+  const offline = useOfflineFlag();
+  const sessionOutbox = outbox.filter((e) => e.sessionId === initial.id);
+  const queuedSession = sessionOutbox.filter((e) => e.state !== "failed");
+  const failedSession = sessionOutbox.filter((e) => e.state === "failed");
+
+  // Cache-on-visit (docs/offline.md): the wire-capped transcript the
+  // page holds IS the cache; one debounced write per change, only
+  // while the page lives. The document half is cached by the
+  // OfflineLayer (one GET per visit).
+  const messagesForCache = useMemo(() => messages, [messages]);
+  useEffect(() => {
+    if (offline) return;
+    const t = setTimeout(() => {
+      void putPane(
+        stampPane(folder.path, initial.id, {
+          title: initial.title,
+          messages: messagesForCache,
+        }),
+      ).catch(() => {
+        // Quota pressure evicts panes elsewhere; losing one cache
+        // write is never a loss of data.
+      });
+    }, 1000);
+    return () => clearTimeout(t);
+  }, [messagesForCache, offline, folder.path, initial.id, initial.title]);
+
+  // Offline recovery (docs/offline.md): an offline cold boot's SSR
+  // document holds the loader snapshot from when the page was last
+  // ONLINE; the IDB pane is the fresher capture. If it has more
+  // messages than the document carried, upgrade — one wholesale
+  // replace, the same shape the reconnect snapshot uses.
+  const [recovered, setRecovered] = useState(false);
+  useEffect(() => {
+    if (!offline || recovered) return;
+    void getPane(folder.path, initial.id).then((entry) => {
+      if (!entry || entry.schema !== PANE_SCHEMA) return;
+      setRecovered(true);
+      if (entry.messages.length > messages.length) {
+        setMessages(entry.messages);
+      }
+    });
+  }, [offline, recovered, folder.path, initial.id, messages.length]);
+
   // ---------------------------------------------------------------------
   // Search deep links: ?focus=<message id> (the picker's search
   // results) scrolls that message into view once and flashes it.
@@ -223,7 +283,15 @@ export function ChatView({
   // in a row would otherwise spend two full rows on two one-line
   // summaries. Purely presentational — `messages` stays the source of
   // truth for ids, deep links and the answered-question pass.
-  const rendered = useMemo(() => mergeThoughts(messages), [messages]);
+  // The optimistic copies of the session's outbox entries ride the
+  // same list (staged ≠ sent — pending pills, never fake sent);
+  // entries whose id the transcript already holds (the ack + SSE
+  // message with the same clientId) are filtered out — transcript
+  // outranks outbox by id, so the swap converges exactly once.
+  const rendered = useMemo(
+    () => mergeThoughts(messages).concat(outboxMessages(outbox, messages, initial.id)),
+    [messages, outbox, initial.id],
+  );
 
   // Turn attribution (docs/conductor.md): map every message that
   // HEADS an answer group (its replyTo differs from the previous
@@ -535,20 +603,16 @@ export function ChatView({
     bargeIn: voicePrefs.bargeIn,
     ramble: voicePrefs.mode === "ramble" || walk,
     onSend: async (text) => {
-      const body = new FormData();
-      body.set("intent", "send");
-      // A turn that arrived by voice is answered for the ear: the
-      // directive rides the prompt (composer-payload.ts) and the
-      // transcript never shows it. Typing still gets rich markdown.
-      body.set(
-        "payload",
-        JSON.stringify({ text, resources: [], medium: "voice" }),
-      );
-      const res = await fetch(sessionUrl(folder.path, initial.id), {
-        method: "post",
-        body,
+      // The one send seam, voice branch (docs/offline.md): a staged
+      // walk-n-talk turn re-enters the loop at flush time, exactly
+      // like a typed one.
+      const out = await sendOrStage(folder.path, initial.id, {
+        text,
+        resources: [],
+        images: [],
+        medium: "voice",
       });
-      if (!res.ok) throw new Error(`send failed: ${res.status}`);
+      if ("error" in out) throw new Error(out.error);
     },
     onExitToEdit: (text) => setVoiceDraft({ text, seq: Date.now() }),
   });
@@ -785,20 +849,16 @@ export function ChatView({
   // the answer.
   const sendAnswer = useCallback(
     async (text: string) => {
-      const body = new FormData();
-      body.set("intent", "send");
-      body.set("payload", JSON.stringify({ text, resources: [] }));
-      try {
-        await fetch(sessionUrl(folder.path, initial.id), {
-          method: "post",
-          body,
-        });
-      } catch {
-        // The SSE stream is the source of truth; a failed send here
-        // surfaces as the composer's own errors do — the message just
-        // doesn't appear. The card's local "sent" state stays, but
-        // the user can still answer in the composer.
-      }
+      // The one send seam (docs/offline.md): a network failure stages
+      // the answer to the outbox; the card's local "sent" state stays
+      // either way — the pending pill (not the card) carries the
+      // staged-but-not-acked truth now.
+      await sendOrStage(folder.path, initial.id, {
+        text,
+        resources: [],
+        images: [],
+        medium: "text",
+      });
     },
     [folder.path, initial.id],
   );
@@ -827,8 +887,12 @@ export function ChatView({
   // What the tiny line above the field says. Priority: something is wrong
   // (stream down) → something is running (turn, queue) → the standing
   // configuration (mode, fence). Nothing to say → no line.
+  // Offline honesty (docs/offline.md): a dropped connection with a
+  // last-known busy state is NOT a live working state — it says so.
   const statusLine = [
-    connected ? null : everConnected.current ? "reconnecting…" : "connecting…",
+    !connected && offline
+      ? "offline — status unknown; replies when back online"
+      : connected ? null : everConnected.current ? "reconnecting…" : "connecting…",
     busy
       ? `working${queueDepth > 0 ? ` · queued ${queueDepth}` : "…"}`
       : null,
@@ -999,6 +1063,30 @@ export function ChatView({
               cacheClearing={cacheClearing}
             />
 
+          )}
+          {failedSession.length > 0 && (
+            <div className="outbox-strip outbox-strip-failed">
+              {failedSession.slice(0, 3).map((e) => (
+                <div key={e.id} className="outbox-strip-row">
+                  <span className="outbox-what">
+                    couldn't send “{(e.payload.text || "(voice turn)").slice(0, 42)}” — {e.lastError}
+                  </span>
+                  <button type="button" onClick={() => void retryFailedEntry(e.id)}>
+                    retry
+                  </button>
+                  <button type="button" onClick={() => void discardEntry(e.id)}>
+                    discard
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {queuedSession.length > 0 && (
+            <div className="outbox-strip outbox-strip-queued" role="status">
+              {queuedSession.length}{" "}
+              {queuedSession.length === 1 ? "message" : "messages"} queued —
+              sending when you're back online
+            </div>
           )}
           <Composer
             folder={folder.path}

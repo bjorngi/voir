@@ -554,6 +554,15 @@ function Text({
   const playable = !!onPlay && !!speakable && chunks.length > 0;
   return (
     <div id={msgDomId(m.id)} className={"relative px-4 py-3 " + (isUser ? "bg-neutral-900" : "")}>
+      {/* Staged-but-not-acked (docs/offline.md — the outbox): the
+          optimistic copy's pill. Gray with a clock, never a delivered
+          checkmark; the transcript's message with the same id replaces
+          this object by identity of id when the ack lands. */}
+      {isUser && (m as { pending?: boolean }).pending && (
+        <span className="msg-pending-pill" aria-label="queued — sending when online">
+          queued
+        </span>
+      )}
       {anchor && (
         <div className="-mx-4 -mt-3 mb-1">
           <ReplyAnchor anchor={anchor} />

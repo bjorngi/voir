@@ -150,3 +150,171 @@ body {
   0% { background-color: rgba(16, 185, 129, 0.26); }
   100% { background-color: transparent; }
 }
+/* ── Offline mode (docs/offline.md) ───────────────────────────────── */
+
+/* The honesty banner: fixed under the safe-area inset, above the
+   app's own content, dismissable by nothing (it's the truth). */
+.offline-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: calc(0.5rem + env(safe-area-inset-top, 0px)) 0.9rem 0.5rem;
+  font-size: 12px;
+  color: #fbbf24;
+  background: rgba(120, 53, 15, 0.92);
+  backdrop-filter: blur(6px);
+}
+.offline-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #fbbf24;
+  opacity: 0.85;
+  animation: offline-pulse 2.2s ease-in-out infinite;
+}
+@keyframes offline-pulse {
+  0%, 100% { opacity: 0.85; }
+  50% { opacity: 0.3; }
+}
+
+/* The offline home's cached-conversation rows (folders view only). */
+.offline-home {
+  border-top: 1px solid #262626;
+  padding: 0.75rem 1rem 2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.offline-home-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #737373;
+}
+.offline-home-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 8px;
+  background: #171717;
+  color: #e5e5e5;
+  font-size: 13px;
+  text-decoration: none;
+}
+.offline-home-row:active {
+  background: #262626;
+}
+.offline-home-hint {
+  font-size: 11px;
+  color: #737373;
+  flex: none;
+  min-width: 3.2rem;
+}
+.offline-home-conductor {
+  border-left: 2px solid #38bdf8;
+}
+.offline-home-none,
+.offline-queued-line {
+  color: #a3a3a3;
+  font-size: 12px;
+}
+
+/* The go-live bar: appears after a flush delivered while the shell
+   was cold; a tap reloads into the live app (never automatic). */
+.offline-reload-bar {
+  position: fixed;
+  bottom: calc(4.6rem + env(safe-area-inset-bottom, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  padding: 0.55rem 1.1rem;
+  border-radius: 999px;
+  font-size: 13px;
+  color: #0b0d10;
+  background: #34d399;
+  border: none;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.5);
+}
+
+/* Failed-strip rows (chat + shell): human decisions need visible
+   lines, not logs (docs/offline.md — staged ≠ sent). */
+.offline-failed-strip {
+  position: fixed;
+  left: 0.5rem;
+  right: 0.5rem;
+  bottom: calc(4.6rem + env(safe-area-inset-bottom, 0px));
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.offline-failed-row,
+.outbox-strip {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.7rem;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.offline-failed-row {
+  background: rgba(127, 29, 29, 0.92);
+  color: #fecaca;
+}
+.outbox-strip {
+  margin: 0 0.4rem 0.35rem;
+}
+.outbox-strip-failed {
+  background: rgba(127, 29, 29, 0.35);
+  color: #fca5a5;
+  flex-direction: column;
+  align-items: stretch;
+}
+.outbox-strip-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.outbox-strip-queued {
+  background: #171717;
+  color: #a3a3a3;
+}
+.outbox-strip button,
+.offline-failed-row button {
+  flex: none;
+  padding: 0.2rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+}
+.offline-failed-what,
+.outbox-what {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The queued pill on an outbox message's own row (Message.tsx). */
+.msg-pending-pill {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  color: #d4d4d4;
+  background: #404040;
+  border: 1px solid #525252;
+}

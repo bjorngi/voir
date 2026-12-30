@@ -37,10 +37,23 @@ const ID = "[0-9a-f]{12}";
  */
 export const IMAGE_MARKER_RE = new RegExp(`\\[Image: (${ID})\\]`, "gi");
 
+/** One @-mention as it rides the wire (the Composer's Mention and
+ *  the Files-tab attach shapes differ; parseComposerPayload reads
+ *  what it knows and skips the rest — resource_links require
+ *  `path`; text-only mentions ride the text). Index signature keeps
+ *  the outbox's payload byte-identical to what the composer would
+ *  have sent (docs/offline.md). */
+export interface ComposerResource {
+  path?: string;
+  name: string;
+  mimeType?: string;
+  [k: string]: unknown;
+}
+
 /** What the Composer submits as `payload` (JSON in the form data). */
 export interface ComposerPayload {
   text: string;
-  resources: Array<{ path: string; name: string; mimeType?: string }>;
+  resources: ComposerResource[];
   images: ImageRef[];
   /** How the turn arrives: spoken (dictated / walk mode) or typed.
    *  See the medium directive below. */
@@ -54,6 +67,7 @@ export interface ComposerPayload {
    */
   clientId?: string;
 }
+
 
 /**
  * Turn medium: how the user delivered this turn, which decides how the

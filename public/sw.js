@@ -1,21 +1,34 @@
 // Voir service worker.
 //
-// Two jobs:
-// 1. The minimum for installability (Android/Chrome require a
-//    fetch-handling SW) plus a network-first navigation fallback
-//    that serves the offline page when the server is unreachable.
-//    The app shell is never cached — Vite fingerprints assets and
-//    the transcript always comes live from the server, so there is
-//    no staleness to manage. API calls and the SSE stream are
-//    ignored entirely; reconnection is handled in the page
-//    (ChatView).
-// 2. Web Push for machine-initiated chats (docs/two-way.md):
-//    `push` shows the notification, `notificationclick` focuses
-//    (or opens) the conversation, `pushsubscriptionchange`
-//    re-subscribes with a fresh endpoint.
+// Jobs:
+// 1. Installability + the offline fallbacks of docs/offline.md:
+//    navigations are network-first; when the network fails, the
+//    exact previously-visited document is served from the `voir-docs`
+//    cache (the pane it captured reads via IDB), falling back to
+//    /offline.html. Vite assets are stale-while-revalidate (they are
+//    fingerprinted, so a cached hit is always valid), thumbs are
+//    cache-first. API calls and the SSE stream are ignored; the page
+//    handles reconnection.
+// 2. The outbox: on `sync` (Android background sync) the SW flushes
+//    staged sends FIFO against the same IndexedDB store the page
+//    uses — one POST in flight, verified by ack, failures left for
+//    the page (docs/offline.md: the page owns the failed/queued UI;
+//    the SW only removes acked entries).
+// 3. Web Push for machine-initiated chats (docs/two-way.md), with the
+//    notification's inline reply participating in the SAME outbox
+//    contract: delivered directly when possible, STAGED (with a
+//    client id) when the network is down — never silently dropped.
 
-const VERSION = "voir-v1";
+const VERSION = "voir-v2";
 const OFFLINE_URL = "/offline.html";
+// Distinct pools so the page's inventory/quota math (pane-cache.ts)
+// can reason about them by name: documents, fingerprints, thumbs.
+const DOCS_CACHE = "voir-docs-v2";
+const ASSETS_CACHE = "voir-assets-v2";
+const THUMBS_CACHE = "voir-thumbs-v2";
+const DB_NAME = "voir-db";
+const ASSET_CAP = 400;
+const THUMB_CAP = 200;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -35,6 +48,113 @@ self.addEventListener("activate", (event) => {
       .then(() => self.clients.claim()),
   );
 });
+
+// Mirrors pane-cache.ts's docUrlKey: the /:params that mutate server
+// state (`shared`, `attach`) are dropped; everything else stays. The
+// page caches the document under this key; the SW looks it up the
+// same way, so a navigation offline hits the exact visited URL.
+function docKey(url) {
+  const u = new URL(url);
+  u.searchParams.delete("shared");
+  u.searchParams.delete("attach");
+  u.searchParams.sort();
+  return u.pathname + u.search;
+}
+
+async function trimCache(name, cap) {
+  const cache = await caches.open(name);
+  const keys = await cache.keys();
+  if (keys.length <= cap) return;
+  for (let i = 0; i < keys.length - cap; i++) {
+    await cache.delete(keys[i]);
+  }
+}
+
+// -- The outbox flusher (shared decision order with outbox.ts) --------
+
+function swOpenDb() {
+  if (!self.indexedDB) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const req = self.indexedDB.open(DB_NAME, 1);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+    req.onblocked = () => resolve(null);
+  });
+}
+
+function swAll(db, store) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readonly");
+    const req = tx.objectStore(store).getAll();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("idb failed"));
+  });
+}
+
+function swDelete(db, store, key) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readwrite");
+    const req = tx.objectStore(store).delete(key);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error ?? new Error("idb failed"));
+  });
+}
+
+// The session URL: mirrors lib/urls.ts's sessionUrl — the folder may
+// carry a slash-prefixed path (encodeURI, the leading `/` kept, the
+// route reads it from the first char).
+function swSessionUrl(folder, sessionId) {
+  return `/f/${encodeURI(folder).replace(/^\//, "")}/s/${sessionId}`;
+}
+
+// FIFO, one POST in flight, verified by ack (docs/offline.md). The
+// SW removes ENTRIES ONLY on a verified `{ok:true}` ack; anything
+// else (no network, server refusal) is left untouched for the page,
+// which owns the honest queued/failed UI. Entries are keyed by the
+// client id, so a double-flush (SW + page racing) dedupes server-
+// side by the same idempotency lane the online sends use.
+async function swFlush() {
+  const db = await swOpenDb();
+  if (!db) return 0;
+  let entries;
+  try {
+    entries = (await swAll(db, "outbox")) ?? [];
+  } catch {
+    return 0;
+  }
+  const queued = entries
+    .filter((e) => e.state !== "failed")
+    .sort((a, b) => a.at - b.at);
+  let acked = 0;
+  for (const entry of queued) {
+    try {
+      const body = new FormData();
+      body.set("intent", "send");
+      body.set("clientSend", "1");
+      body.set("payload", JSON.stringify({ ...entry.payload, clientId: entry.id }));
+      const res = await fetch(
+        swSessionUrl(entry.folder, entry.sessionId),
+        { method: "post", body },
+      );
+      if (!res.ok) continue; // server spoke and refused: leave for the page
+      const out = await res.json().catch(() => ({}));
+      if (!out.ok) continue;
+      await swDelete(db, "outbox", entry.id);
+      acked += 1;
+    } catch {
+      break; // network down: stop the pass, park the rest
+    }
+  }
+  db.close();
+  return acked;
+}
+
+self.addEventListener("sync", (event) => {
+  if (event.tag !== "voir-outbox") return;
+  event.waitUntil(swFlush());
+});
+
+// -- Fetch handling ----------------------------------------------------
 
 self.addEventListener("fetch", (event) => {
   const { request } = event;
@@ -79,17 +199,73 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Thumbnail images (upload store + image file URLs): cache-first —
+  // they are immutable content, and they are the heaviest thing an
+  // offline replay fetches repeatedly.
+  if (request.method === "GET" && (url.pathname.startsWith("/api/uploads/") || /\.(png|jpe?g|gif|webp|avif)$/i.test(url.pathname))) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(VERSION);
+        const hit = await cache.match(request);
+        if (hit) return hit;
+        try {
+          const res = await fetch(request);
+          if (res.ok) {
+            await cache.put(request, res.clone());
+            void trimCache(VERSION, THUMB_CAP);
+          }
+          return res;
+        } catch {
+          return Response.error();
+        }
+      })(),
+    );
+    return;
+  }
+
   // Only same-origin document navigations. Everything else —
   // Vite assets, fonts, API calls, the SSE stream — goes to the
-  // network untouched.
-  if (request.mode !== "navigate") return;
-  event.respondWith(
-    fetch(request).catch(() =>
-      caches
-        .match(OFFLINE_URL)
-        .then((cached) => cached || Response.error()),
-    ),
-  );
+  // network untouched (assets are served via the normal browser
+  // cache; the SWR pool below is for offline replay).
+  if (request.mode === "navigate") {
+    event.respondWith(
+      (async () => {
+        try {
+          const res = await fetch(request);
+          return res;
+        } catch {
+          const cache = await caches.open(VERSION);
+          const doc = await cache.match(docKey(request.url));
+          if (doc) return doc;
+          const offline = await cache.match(OFFLINE_URL);
+          return offline || Response.error();
+        }
+      })(),
+    );
+    return;
+  }
+
+  // Build assets (Vite fingerprints): stale-while-revalidate. The
+  // cached hit is always valid for its own fingerprint; the refresh
+  // keeps later navigations warm when the network is around.
+  if (request.method === "GET" && url.pathname.startsWith("/assets/")) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(VERSION);
+        const hit = await cache.match(request);
+        const network = fetch(request)
+          .then((res) => {
+            if (res && res.ok) {
+              cache.put(request, res.clone());
+              trimCache(VERSION, ASSET_CAP);
+            }
+            return res;
+          })
+          .catch(() => hit || Response.error());
+        return hit || network;
+      })(),
+    );
+  }
 });
 
 // -- Web Push -----------------------------------------------------------
@@ -138,32 +314,86 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   // Inline reply: the user typed text straight into the shade.
-  // POST it to the session (no app launch — that's the native
-  // part) and confirm with a quiet follow-up notification.
+  // POST it to the session — no app launch (that's the native
+  // part) — and confirm with a quiet follow-up notification. A
+  // network failure STAGES the reply into the outbox with its own
+  // client id (docs/offline.md): re-entering the queue at flush
+  // time, idempotent by the same lane as every other sender.
   if (event.action === "reply" && event.reply) {
     const { folder, sessionId } = event.notification.data || {};
     const text = event.reply;
     event.waitUntil(
       (async () => {
         let ok = false;
+        let staged = false;
         if (folder && sessionId) {
+          const clientId =
+            "sw-" +
+            Date.now().toString(36) +
+            "-" +
+            Math.random().toString(36).slice(2, 10);
           try {
-            const res = await fetch(`/api/sessions/${sessionId}/action`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ folder, kind: "send", text }),
+            const body = new FormData();
+            body.set("intent", "send");
+            body.set("clientSend", "1");
+            body.set(
+              "payload",
+              JSON.stringify({
+                text,
+                clientId,
+                resources: [],
+                images: [],
+                medium: "text",
+              }),
+            );
+            const res = await fetch(swSessionUrl(folder, sessionId), {
+              method: "post",
+              body,
             });
             ok = res.ok;
           } catch {
             ok = false;
           }
+          if (!ok) {
+            const db = await swOpenDb();
+            if (db) {
+              try {
+                const tx = db.transaction("outbox", "readwrite");
+                tx.objectStore("outbox").put({
+                  id: clientId,
+                  folder,
+                  sessionId,
+                  at: Date.now(),
+                  payload: { text, resources: [], images: [], medium: "text" },
+                  state: "queued",
+                  by: "notification-reply",
+                  attempts: 0,
+                });
+                await new Promise((resolve, reject) => {
+                  tx.oncomplete = () => resolve();
+                  tx.onerror = () => reject(tx.error);
+                });
+                staged = true;
+                if (self.registration.sync) {
+                  await self.registration.sync.register("voir-outbox");
+                }
+              } catch {
+                staged = false;
+              } finally {
+                db.close();
+              }
+            }
+            void swFlush();
+          }
         }
         await self.registration.showNotification(
-          ok ? "Reply sent" : "Reply failed",
+          ok ? "Reply sent" : staged ? "Reply queued offline" : "Reply not delivered",
           {
             body: ok
               ? "pi is working — check the chat for the answer."
-              : "Could not deliver — open the chat and resend.",
+              : staged
+                ? "You're offline — it sends when you're back online."
+                : "Could not deliver — open the chat and resend.",
             tag: `voir:${sessionId}`,
             renotify: true,
             icon: "/icons/icon-maskable-512.png",

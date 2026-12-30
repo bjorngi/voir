@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { OfflineLayer } from "~/lib/offline/OfflineLayer";
 import {
   isRouteErrorResponse,
   Links,
@@ -64,7 +65,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
-  return <Outlet />;
+  return (
+    <>
+      {/* Offline mode (docs/offline.md): the boot probe, document
+          cache-on-visit, outbox flush triggers, and the honesty
+          banner/strips. Renders nothing online. */}
+      <OfflineLayer />
+      <Outlet />
+    </>
+  );
 }
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {

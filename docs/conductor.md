@@ -384,6 +384,38 @@ conductor are untrusted input at the same trust tier as everything
 else on this box; provenance markers and server-side budgets are the
 structural mitigations, not the only ones worth having.
 
+## Session lifecycle — the worker list (2026-12-30)
+
+Every dispatched worker carries a lifecycle state; the fleet board
+sorts the work, honest rows only. Machine proposes, owner confirms:
+
+- **active** — a dispatch re-opens (the only road out of archived and
+  ready). Not dispatched and never re-classified = active by default.
+- **waiting** — blocked on the owner, one inline reason. Set by the
+  worker text that hands the ball back, and by the owner's "needs
+  more"; rows with a pending ask_user (or a final message naming the
+  human) surface first regardless of state.
+- **parked** — cron sessions always park, never done: settled cron
+  parks by type, a cron close-out parks, and the archive sweep only
+  ever takes ready sessions, so automated work can never be eaten.
+- **ready** — the worker's own close-out (below). awaiting your check.
+- **archived** — the owner's spot-check ("check") folds the row out;
+  transcripts, chips and search stay (the chip reports archived).
+
+### The close-out protocol (standing doctrine for dispatch briefs)
+
+A worker whose work is fully done reports readiness through the
+`set_digests` close-out — the session's own reply, only for its OWN
+folder, with three evidence lines: `tests` (the last test/verify
+state as run — "passing N/N", never "I assume"), `verified` (what
+was actually verified, end to end, named), and `delivered` (the one
+line of what arrived). The close-out is a PROPOSAL, not a completion:
+it makes the session ready — awaiting the owner's check — and only
+the owner's check marks it checked-off. A close-out without evidence
+is an unfinished session; cron sessions cannot close out to done at
+all. Done requires Bjørn's spot-check — machine proposes, owner
+confirms.
+
 ## Edge cases
 
 - **Conductor folder offline** → `/c` degrades like any chat (existing

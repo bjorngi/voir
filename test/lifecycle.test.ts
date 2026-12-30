@@ -16,6 +16,7 @@ import {
   ownerActionReason,
 } from "../app/lib/digests.server";
 import {
+  blockedOnUserOf,
   ownerArchiveCheck,
   ownerNeedsMore,
   workerCloseOut,
@@ -107,6 +108,30 @@ test("ownerActionReason lifts the sentence around the needs-you phrase", () => {
   );
 });
 
+test("quoted spans are examples, not admissions — the self-citing report", () => {
+  // The false positive that named this rule: a report describing the
+  // detector quoted its own trigger phrase verbatim and flagged its
+  // author. The real ask (unquoted) still lands.
+  assert.equal(
+    ownerActionReason(
+      '`blockedOnUserOf` (the pending-ask_user / "I need Bjørn" derivation) rode this commit — unit-tested.',
+    ),
+    undefined,
+  );
+  assert.equal(
+    ownerActionReason(
+      'Report attached; the doc example reads "waiting for you to confirm" verbatim. Landed.',
+    ),
+    undefined,
+  );
+  assert.equal(
+    ownerActionReason(
+      'Wire cap landed. I need Bjørn to pick the collapse behavior for giant tool output.',
+    ),
+    "I need Bjørn to pick the collapse behavior for giant tool output",
+  );
+});
+
 test("isCronSession reads the seed marker, not the folder or title", () => {
   assert.equal(isCronSession(cronMsg()), true);
   assert.equal(isCronSession([]), false);
@@ -145,6 +170,25 @@ test("close-out → ready with evidence; the owner's check archives; needs-more 
   const back = lifecycleStore.get("/w/x", "s-close");
   assert.equal(back?.state, "waiting");
   assert.equal(back?.reason, "the docs lane was skipped");
+});
+
+test("blockedOnUserOf ignores quoted trigger phrases — the self-citing report", () => {
+  const sess = (messages: ChatMessage[]): Parameters<typeof blockedOnUserOf>[0] =>
+    ({ id: "s", createdAt: 0, busy: false, messages }) as Parameters<
+      typeof blockedOnUserOf
+    >[0];
+  const agentText = (text: string): ChatMessage =>
+    ({ id: "a", role: "agent", kind: "text", text, at: 2 }) as ChatMessage;
+  // A report citing the example in quotes: not blocked.
+  assert.equal(
+    blockedOnUserOf(
+      sess([agentText('the pending-ask_user / "I need Bjørn" derivation rode this commit')]),
+    ),
+    undefined,
+  );
+  // The worker actually handing the ball over: blocked.
+  const hit = blockedOnUserOf(sess([agentText("Suite is green. I need Bjørn to decide the fold behavior.")]));
+  assert.ok(hit?.what.includes("decide the fold behavior"));
 });
 
 test("the sweep archives ready sessions only — cron sessions (parked) survive", () => {

@@ -447,23 +447,29 @@ export function isCronSession(messages: Array<ChatMessage>): boolean {
  * (orchestrator.server.ts) — the one-line reason is the sentence.
  */
 export function ownerActionReason(text: string): string | undefined {
+  // Quoted spans are examples, not admissions: a report that cites
+  // the trigger phrase ("I need Bjørn …") isn't the worker asking.
+  // Strip short straight-quoted spans before scanning — under-
+  // flagging is the right bias for a blocked flag; the next settle
+  // or a real ask_user catches the honest case.
+  const scan = text.replace(/"[^"\n]{1,120}"/g, " ");
   const m =
     /\b(?:needs?|waiting (?:on|for)|blocked (?:on|by)) (?:Bjørn|you|the user|your)\b/i.exec(
-      text,
+      scan,
     );
   if (!m) return undefined;
   const start = Math.max(
-    text.lastIndexOf(".", m.index),
-    text.lastIndexOf("\n", m.index),
-    text.lastIndexOf("\n\n", m.index),
+    scan.lastIndexOf(".", m.index),
+    scan.lastIndexOf("\n", m.index),
+    scan.lastIndexOf("\n\n", m.index),
   ) + 1;
   let end = -1;
   for (const stop of [".", "!", "?", "\n"]) {
-    const i = text.indexOf(stop, m.index + m[0].length);
+    const i = scan.indexOf(stop, m.index + m[0].length);
     if (i !== -1 && (end === -1 || i < end)) end = i;
   }
-  return text
-    .slice(start, end === -1 ? text.length : end)
+  return scan
+    .slice(start, end === -1 ? scan.length : end)
     .trim()
     .slice(0, 160)
     .trim();

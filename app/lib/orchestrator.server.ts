@@ -353,8 +353,15 @@ export function blockedOnUserOf(
   // No pending question: the worker's newest agent text (by
   // construction nothing human followed it) may name the user.
   if (lastAgentText) {
-    const m = NEEDS_YOU.exec(lastAgentText);
-    if (m) return { what: sentenceAround(lastAgentText, m), at: lastAgentAt };
+    // Quoted spans are examples, not admissions (docs/conductor.md —
+    // the false positive that named this rule: a report citing the
+    // trigger phrase verbatim flagged its own author). Strip short
+    // straight-quoted spans before scanning — under-flagging is the
+    // right bias for a blocked flag.
+    const scan = lastAgentText.replace(/"[^"\n]{1,120}"/g, " ");
+    const m = NEEDS_YOU.exec(scan);
+    if (m)
+      return { what: sentenceAround(scan, m), at: lastAgentAt };
   }
   return undefined;
 }

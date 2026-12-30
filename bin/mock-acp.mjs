@@ -267,6 +267,37 @@ const SEED_HISTORY = {
       status: "completed",
     },
     {
+      // Giant tool output — the load-path worst case (see
+      // app/lib/wire-truncate.server.ts and the walkthrough's
+      // load-path guard). ~200KB, tail marker past the 6KB wire cap.
+      kind: "tool",
+      toolCallId: "tc-envdump-1",
+      toolKind: "bash",
+      title: "env | sort",
+      status: "in_progress",
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text:
+              "PATH=/usr/local/bin:/usr/bin:/bin\n" +
+              Array.from(
+                { length: 3000 },
+                (_, i) =>
+                  `SEED_VAR_${String(i).padStart(4, "0")}=padding-0123456789abcdef-${i}`,
+              ).join("\n") +
+              "\nSEED_TAIL_MARKER=wire-cap-e2e\n",
+          },
+        },
+      ],
+    },
+    {
+      kind: "tool_update",
+      toolCallId: "tc-envdump-1",
+      status: "completed",
+    },
+    {
       kind: "agent",
       text:
         "Short version: Voir is a chat interface for ACP-compatible coding agents " +
@@ -1104,6 +1135,11 @@ const handlers = {
       .filter(Boolean)
       .join(" ")
       .trim();
+    // The voir id marker ([voir: <id>], docs/offline.md) rides the
+    // prompt for idempotency — durable agent truth — but it is wire
+    // plumbing, not human words: the echo quotes without it (the
+    // marker still lands in the mock's transcript history).
+    const speakText = userText.replace(/\[voir: [0-9A-Za-z_-]{8,64}\] ?/g, "").trim();
     // Image blocks (with their `[Image: <id>]` markers) exercise
     // the whole wire path — see docs/images-and-share.md.
     const imageCount = (prompt ?? []).filter(
@@ -1118,7 +1154,7 @@ const handlers = {
       });
       emit({
         sessionUpdate: "agent_thought_chunk",
-        content: { type: "text", text: `You said: "${userText.slice(0, 80)}"${imageNote}.\n` },
+        content: { type: "text", text: `You said: "${speakText.slice(0, 80)}"${imageNote}.\n` },
       });
       await sleep(STREAM_DELAY_MS);
     }

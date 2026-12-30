@@ -173,9 +173,72 @@ function materializeWorktree(fixture) {
   return dst;
 }
 
+/**
+ * The lifecycle preseed (docs/conductor.md — the worker list):
+ * one dispatch-registry row + the close-out that proposed it ready —
+ * the board's "awaiting your check" lane has content on first
+ * paint, and the walkthrough's lifecycle step drives the owner's
+ * check/needs-more affordances against a known row. Written only
+ * under --fresh, into the isolated runtime (never production
+ * state: VOIR_DATA_DIR is redirected before this runs).
+ */
+function preseedLifecycle() {
+  const projectB = join(WORKTREES, "project-b");
+  const workerSession = "seed-b-what-is-voir";
+  const conductorFolder = WORKTREES + "/conductor";
+  const at = Date.now();
+  writeFileSync(
+    join(DATA_DIR, "dispatch-registry.json"),
+    JSON.stringify(
+      {
+        version: 1,
+        entries: {
+          [projectB + "\u0000" + workerSession]: {
+            conductorFolder,
+            conductorSessionId: "seed-c-conductor-home",
+            workerFolder: projectB,
+            sessionId: workerSession,
+            topic: "voir overview",
+            title: "What is voir",
+            at,
+            report: true,
+            budgetLeft: 1,
+            relays: 1,
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  writeFileSync(
+    join(DATA_DIR, "session-digests.json"),
+    JSON.stringify(
+      {
+        version: 2,
+        entries: {},
+        lifecycle: {
+          [projectB + "\u0000" + workerSession]: {
+            state: "ready",
+            at,
+            evidence: {
+              tests: "walkthrough green",
+              verified: "the board's ready lane end to end",
+              delivered: "a ready worker the owner can check off",
+            },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+}
+
 function preseedSessionStatus() {
   const file = join(DATA_DIR, "session-status.json");
   if (existsSync(file)) return; // runtime state survives restarts
+  preseedLifecycle();
   const projectA = join(WORKTREES, "project-a");
   const projectB = join(WORKTREES, "project-b");
   const at = Date.now();

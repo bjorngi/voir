@@ -113,7 +113,15 @@ async function sendAndWaitForTurn(page: Page, text: string) {
   // keeps each run's text unique.
   const tagged = `${text} [${test.info().project.name}]`;
   const composer = page.locator("textarea").first();
-  const echo = page.getByText(`You said: "${tagged}"`);
+  // The mock quotes the RAW prompt it received — and since the
+  // outbox lane (docs/offline.md) every prompt carries the
+  // `[voir: <id>]` idempotency marker ahead of the text (durable
+  // agent truth; voir strips it from user-turn display, but the
+  // agent's own echo may quote it). Tolerate it either way.
+  const esc = tagged.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const echo = page.getByText(
+    new RegExp(`You said: "(?:\\[voir: [0-9A-Za-z_-]{8,64}\\] )?${esc}"`),
+  );
 
   // Dev mode serves unbundled modules, so SSR markup is interactive
   // well before React hydrates. A keystroke in that window fills the
@@ -553,12 +561,18 @@ test("conductor — three entry points, the fleet board and chips render", async
 
 const OFFLINE_TAG = "staged while offline";
 
+/** Each run names its session uniquely — a shared long-lived stack
+ *  (probe configs) would otherwise count echoes from past runs. */
+function runTag(): string {
+  return `${OFFLINE_TAG} ${Date.now().toString(36)}`;
+}
+
 test("offline — a message goes staged (pill, strip) and flushes exactly once", async ({
   page,
 }) => {
   await openSession(page, SHORT_A, "Fix flaky E2E tests", "dynamic allocation");
   const context = page.context();
-  const tagged = `${OFFLINE_TAG} [${test.info().project.name}]`;
+  const tagged = `${runTag()} [${test.info().project.name}]`;
 
   // Go offline mid-chat (the live page keeps everything in memory;
   // SSE dies, the honesty state takes over).
@@ -581,16 +595,25 @@ test("offline — a message goes staged (pill, strip) and flushes exactly once",
     /sending when you/,
   );
 
-  // Back online: the verified-ack flush. The pill swaps for the
-  // server-truth message; the mock's echo (`You said: …`) proves the
-  // agent got it — and must appear EXACTLY once (a retry double-send
-  // would echo twice; the clientId dedupe forbids that).
+  // The verified-ack flush. The pill swaps for the server-truth
+  // message; the mock's echo (`You said: …`) proves the agent got it
+  // — and must appear EXACTLY once (a retry double-send would echo
+  // twice; the clientId dedupe forbids that). The quote carries the
+  // `[voir: …]` idempotency marker the agent received (the display
+  // strips it — the mock quotes its raw prompt), so the needle is
+  // marker-tolerant and exactness is still enforced (count 1).
   await context.setOffline(false);
   await expect(strip).toHaveCount(0, { timeout: 30_000 });
   await expect(pill).toHaveCount(0, { timeout: 30_000 });
-  await expect(page.getByText(`You said: "${tagged}"`)).toHaveCount(1, {
-    timeout: 30_000,
-  });
+  // Exactness: the user row for THIS message appears exactly once —
+  // transcript truth holds one row per clientId (a retried flush
+  // would land twice). Exact text match: the reply-anchor ("re: …")
+  // and the jump buttons quote the row's text too — only the row
+  // itself IS the text exactly. (The mock's echo quotes the raw
+  // prompt and truncates its excerpt — not a stable needle.)
+  await expect(
+    page.getByText(tagged, { exact: true }),
+  ).toHaveCount(1, { timeout: 30_000 });
 });
 
 test("offline — a cold reload on the same URL boots from the cached document", async ({
@@ -618,4 +641,117 @@ test("offline — a cold reload on the same URL boots from the cached document",
   await expect(page.locator(".offline-banner")).toHaveCount(0, {
     timeout: 30_000,
   });
+});
+
+// ── Session lifecycle (docs/conductor.md — the worker list) ──────────────────
+// The owner's rules, dressed in the board's own affordances: ready
+// shows "awaiting your check" + the close-out evidence; his check
+// archives (the row folds out); "needs more" returns it to waiting
+// with his reason. The full state machine (dispatch re-opens,
+// cron always parks, plain settles hold) is unit-covered in
+// test/lifecycle.test.ts; the board lane is what a human touches.
+// The dev stack preseeds one ready row (bin/dev.mjs) so the lane
+// has known content on first paint.
+
+test("lifecycle — the ready lane proposes, the check archives, needs-more waits", async ({
+  page,
+}) => {
+  await gotoHome(page);
+
+  // Self-reset: display projects share one stack, so an earlier
+  // project's check may already have archived the preseeded row and
+  // its needs-more pass wiped the evidence (an owner asking for more
+  // discards the close-out — the work isn't the work it promised).
+  // The restore goes through the same door a worker uses: a
+  // set_digests closeOut with fresh evidence — machine proposes.
+  const preseed = "seed-b-what-is-voir";
+  const workerFolder = ROOT + "/dev-data/worktrees/project-b";
+  const closeOut = {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: {
+      name: "set_digests",
+      arguments: {
+        digests: [
+          {
+            folder: workerFolder,
+            sessionId: preseed,
+            closeOut: {
+              tests: "walkthrough green",
+              verified: "the board's ready lane end to end",
+              delivered: "a ready worker the owner can check off",
+            },
+          },
+        ],
+      },
+    },
+  };
+  const mcp = await page.request.post(
+    "/orchestrator/mcp?folder=" + workerFolder,
+    {
+      headers: {
+        "Content-Type": "application/json",
+        "X-Voir-Token": "dev-voir-orchestrator",
+      },
+      data: closeOut,
+    },
+  );
+  expect(mcp.status()).toBe(200);
+  expect((await (await mcp).text())).toContain("proposed ready");
+
+  // Entry through the conductor surface (a phone has no address bar).
+  await page.getByTestId("conductor-link").click();
+  await page.waitForLoadState("networkidle");
+  const board = page.getByTestId("fleet-board");
+  // The row tag AND the ready lane both carry the phrase (tag on the
+  // row, lane as the action strip beneath it) — hence .first().
+  await expect(board.getByText("awaiting your check").first()).toBeVisible();
+  await expect(board.getByText("a ready worker the owner can check off")).toBeVisible();
+
+  // The chip API carries the lifecycle to the voir:s: chips.
+  const fleet = (await (await page.request.get("/api/orchestration")).json())
+    .fleet as Array<{ sessionId: string; lifecycle?: { state: string } }>;
+  const ready = fleet.find((r) => r.lifecycle?.state === "ready");
+  expect(ready).toBeTruthy();
+  const chip = await (
+    await page.request.get("/api/session-chip/" + ready!.sessionId)
+  ).json();
+  expect((chip as { lifecycle?: string }).lifecycle).toBe("ready");
+
+  // "needs more" first: the owner's reason makes it waiting.
+  page.on("dialog", (d) => d.accept("the search lane was skipped"));
+  await board.getByRole("button", { name: "needs more" }).click();
+  await expect(board.getByText("waiting").first()).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // Re-ready through the conductor API (the dispatch/override door),
+  // then the check archives — the row folds out on the next poll.
+  const res = await page.request.post("/api/orchestration", {
+    headers: { "Content-Type": "application/json" },
+    data: {
+      folder: ROOT + "/dev-data/worktrees/project-b",
+      setState: "ready",
+      sessionId: ready!.sessionId,
+    },
+  });
+  expect(res.status()).toBe(200);
+  await expect(
+    board.getByText("awaiting your check").first(),
+  ).toBeVisible({ timeout: 15_000 });
+  await board.getByRole("button", { name: "check" }).click();
+  await expect(
+    board.getByText("awaiting your check"),
+  ).toHaveCount(0, { timeout: 30_000 });
+  const after = (await (await page.request.get("/api/orchestration")).json())
+    .fleet as Array<{ sessionId: string }>;
+  expect(after.some((r) => r.sessionId === ready!.sessionId)).toBe(false);
+
+  // The archive is checkable-off, never destructive: the transcript
+  // stays (chips still resolve, honestly labeled archived).
+  const chipAfter = await (
+    await page.request.get("/api/session-chip/" + ready!.sessionId)
+  ).json();
+  expect((chipAfter as { lifecycle?: string }).lifecycle).toBe("archived");
 });

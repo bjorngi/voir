@@ -37,6 +37,67 @@ const DOT: Record<FleetRow["state"], string> = {
   offline: "bg-rose-500",
 };
 
+/** The lifecycle tag a row carries (active is silent — the dot). */
+const LIFE_TAG: Record<string, { label: string; cls: string } | undefined> = {
+  waiting: { label: "waiting", cls: "text-amber-400" },
+  ready: {
+    label: "awaiting your check",
+    cls: "text-emerald-400",
+  },
+  parked: { label: "parked", cls: "text-neutral-500" },
+  active: undefined,
+  archived: undefined,
+};
+
+/** The ready lane: the worker's close-out evidence, one line,
+ *  plus the two owner actions — check (→ archived) and "needs
+ *  more" (→ waiting with the reason). Machine proposes, the
+ *  owner confirms (docs/conductor.md — the spot-check rule). */
+export function ReadyLane({
+  row,
+  onAction,
+}: {
+  row: FleetRow;
+  onAction: (op: Record<string, unknown>) => void;
+}) {
+  const ev = row.lifecycle?.evidence;
+  return (
+    <div className="border-t border-neutral-900 bg-neutral-900/60 px-3 py-1.5">
+      <div className="flex items-center gap-2">
+        <span className="font-mono text-[10px] text-emerald-400">
+          awaiting your check
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[11px] text-neutral-400">
+          {ev?.delivered
+            ? `${ev.delivered}${ev.tests ? ` · ${ev.tests}` : ""}`
+            : "no evidence recorded"}
+        </span>
+        <button
+          type="button"
+          onClick={() => onAction({ check: row.sessionId })}
+          title="Spot-check done → the session archives (transcript + search stay)"
+          className="shrink-0 rounded px-2 py-0.5 font-mono text-[10px] text-emerald-300 hover:bg-neutral-800"
+        >
+          check
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            onAction({
+              needsMore: row.sessionId,
+              reason: window.prompt("What is missing?") ?? undefined,
+            })
+          }
+          title="Back to waiting with your reason"
+          className="shrink-0 rounded px-2 py-0.5 font-mono text-[10px] text-neutral-400 hover:bg-neutral-800"
+        >
+          needs more
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function FleetBoard({ seed }: { seed: ConductorInfo & { fleet: FleetRow[] } }) {
   const [info, setInfo] = useState<ConductorInfo>(seed);
   const [fleet, setFleet] = useState<FleetRow[]>(seed.fleet);
@@ -152,39 +213,75 @@ export function FleetBoard({ seed }: { seed: ConductorInfo & { fleet: FleetRow[]
           {fleet.map((row) => (
             <li
               key={`${row.folder}:${row.sessionId}`}
-              className="relative flex items-center gap-2 border-t border-neutral-900 px-3 py-1.5"
+              className={
+                "flex " +
+                (row.lifecycle?.state === "ready" ? "flex-wrap " : "items-center ") +
+                "border-t border-neutral-900"
+              }
             >
-              <span
-                aria-hidden
-                title={row.state}
-                className={"h-1.5 w-1.5 shrink-0 rounded-full " + DOT[row.state]}
-              />
+              {/* The whole row is the tap target — the previous
+                  link wrapped only the topic text, which read as
+                  display-only on a phone (Bjørn's feedback). Tapping
+                  anywhere on the row opens the worker chat; only ✕ is
+                  excluded. The ↗ states it. */}
               <Link
                 to={`/f/${row.folder.replace(/^\//, "")}/s/${row.sessionId}`}
-                className="min-w-0 flex-1 truncate text-left text-[12px] text-neutral-200"
-                title={`${row.topic} — ${row.folder}`}
+                className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left active:bg-neutral-900"
+                title={`Open ${row.topic} — ${row.folder}`}
               >
-                <span className="text-neutral-400">{row.topic}</span>
-                <span className="text-neutral-600"> · {shortPath(row.folder)}</span>
-                {row.title && row.title !== row.topic ? (
-                  <span className="text-neutral-500"> · {row.title}</span>
-                ) : null}
+                <span
+                  aria-hidden
+                  title={row.state}
+                  className={"h-1.5 w-1.5 shrink-0 rounded-full " + DOT[row.state]}
+                />
+                {row.blockedOnUser && (
+                  <span
+                    title={`Blocked on you — ${row.blockedOnUser.what}`}
+                    className="shrink-0 font-mono text-[11px] text-amber-400"
+                  >
+                    ◇
+                  </span>
+                )}
+                <span className="min-w-0 flex-1 truncate text-[12px] text-neutral-200">
+                  <span className="text-neutral-400">{row.topic}</span>
+                  <span className="text-neutral-600"> · {shortPath(row.folder)}</span>
+                  {row.title && row.title !== row.topic ? (
+                    <span className="text-neutral-500"> · {row.title}</span>
+                  ) : null}
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-neutral-600">
+                  {row.state === "working" && row.queued > 0
+                    ? `queued ${row.queued}`
+                    : relAge(row.lastActivityAt)}
+                  {row.relays > 0 ? ` · ${row.relays}↩` : ""}
+                  {LIFE_TAG[row.lifecycle?.state ?? ""] ? (
+                    <span
+                      className={LIFE_TAG[row.lifecycle!.state!]!.cls}
+                      title={row.lifecycle?.reason}
+                    >
+                      {" · "}{LIFE_TAG[row.lifecycle!.state!]!.label}
+                    </span>
+                  ) : null}
+                </span>
+                <span
+                  aria-hidden
+                  className="shrink-0 font-mono text-[10px] text-neutral-600"
+                >
+                  ↗
+                </span>
               </Link>
-              <span className="shrink-0 font-mono text-[10px] text-neutral-600">
-                {row.state === "working" && row.queued > 0
-                  ? `queued ${row.queued}`
-                  : relAge(row.lastActivityAt)}
-                {row.relays > 0 ? ` · ${row.relays}↩` : ""}
-              </span>
               <button
                 type="button"
                 onClick={() => post({ unown: row.sessionId })}
                 aria-label="Release from fleet"
                 title="Release from fleet — the worker keeps its chat"
-                className="shrink-0 px-1 font-mono text-[11px] text-neutral-600 active:text-neutral-300"
+                className="shrink-0 px-3 py-1.5 font-mono text-[11px] text-neutral-600 active:text-neutral-300"
               >
                 ✕
               </button>
+              {row.lifecycle?.state === "ready" && (
+                <ReadyLane row={row} onAction={post} />
+              )}
             </li>
           ))}
         </ul>

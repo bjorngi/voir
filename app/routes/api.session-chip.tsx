@@ -1,6 +1,7 @@
 import type { Route } from "./+types/api.session-chip";
 import { sessionManager, activityOf } from "~/lib/sessions.server";
 import { sessionUrl } from "~/lib/urls";
+import { lifecycleStore } from "~/lib/digests.server";
 
 /**
  * The `voir:s:<sessionId>` chip resolver (docs/conductor.md —
@@ -29,6 +30,7 @@ export async function loader({ params }: Route.LoaderArgs) {
   }
   const { state, session } = found;
   const a = activityOf(state, session);
+  const life = lifecycleStore.get(state.path, session.id);
   return Response.json({
     sessionId: session.id,
     folder: state.path,
@@ -36,6 +38,7 @@ export async function loader({ params }: Route.LoaderArgs) {
     state: a.state,
     queued: a.queued,
     lastActivityAt: a.lastActivityAt,
+    lifecycle: life?.state,
     url: sessionUrl(state.path, session.id),
   });
 }

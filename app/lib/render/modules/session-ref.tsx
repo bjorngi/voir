@@ -19,6 +19,7 @@ interface ChipData {
   kind: "ok" | "gone";
   title?: string;
   state?: string;
+  lifecycle?: string;
   url?: string;
 }
 
@@ -36,6 +37,15 @@ const STATE_LABEL: Record<string, string> = {
   fresh: "new",
   idle: "idle",
   offline: "offline",
+};
+
+/** The lifecycle tag next to the live state (active is silent).
+ *  Ready is the loud one: the machine proposes, the owner checks. */
+const LIFE_LABEL: Record<string, string> = {
+  ready: "· ready (awaiting your check)",
+  parked: "· parked",
+  waiting: "· needs you",
+  archived: "· archived",
 };
 
 export default function SessionRef({ ref_, token }: { ref_: string; token: string }) {
@@ -104,6 +114,8 @@ export default function SessionRef({ ref_, token }: { ref_: string; token: strin
       <span className="truncate text-[12px] text-neutral-200">{label}</span>
       <span className="shrink-0 font-mono text-[10px] text-neutral-500">
         {STATE_LABEL[data.state ?? ""] ?? ""}
+        {"\u2009"}
+        {LIFE_LABEL[data.lifecycle ?? ""] ?? ""}
       </span>
     </Link>
   );

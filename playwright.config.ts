@@ -66,8 +66,12 @@ export default defineConfig({
     // shell that already carries a token (a voir-spawned agent,
     // a production .env export) would point the assertions at a
     // stack that answers 401. Same isolation spirit as
-    // VOIR_DATA_DIR.
-    env: { VOIR_INFO_TOKEN: "dev-voir-info" },
+    // VOIR_DATA_DIR. Same reasoning for the orchestrator token:
+    // the lifecycle step's MCP dispatch posts with the dev value.
+    env: {
+      VOIR_INFO_TOKEN: "dev-voir-info",
+      VOIR_ORCHESTRATOR_TOKEN: "dev-voir-orchestrator",
+    },
     url: "http://127.0.0.1:9300/api/folders",
     // dev.mjs only reports "up" once both mock agents registered,
     // but this health URL answers as soon as vite listens —
